@@ -1,0 +1,25 @@
+# Build output
+build/
+
+# Managed components (auto-downloaded by IDF component manager)
+managed_components/
+
+# SDK config backup
+sdkconfig.old
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python
+__pycache__/
+*.py[cod]
+
