@@ -63,8 +63,10 @@ void app_main(void)
     
     pca9557_init();  // IO扩展芯片初始化
     bsp_lvgl_start(); // 初始化液晶屏lvgl接口
-    bsp_spiffs_mount(); // SPIFFS文件系统初始化
-    bsp_codec_init(); // 音频初始化
+#if FEATURE_MUSIC_EN
+    bsp_spiffs_mount(); // SPIFFS文件系统初始化（音乐播放器使用）
+    bsp_codec_init(); // 音频芯片初始化（音乐播放器使用）
+#endif
 
     lv_gui_start(); // 显示开机界面
 
