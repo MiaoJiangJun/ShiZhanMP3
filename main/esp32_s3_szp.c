@@ -735,12 +735,15 @@ esp_err_t bsp_sdcard_mount(void)
     esp_vfs_fat_sdmmc_mount_config_t mount_config = {
         .format_if_mount_failed = false,  // 加载不成功是否需要格式化
         .max_files = 5,                   // 最大文件数
-        .allocation_unit_size = 8 * 1024
+        .allocation_unit_size = 32 * 1024  // 增加到32KB以提高性能
     };
 
     sdmmc_host_t sdmmc_host = SDMMC_HOST_DEFAULT(); // SDMMC主机接口配置
+    // 尝试使用更高频率
+    sdmmc_host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
+    
     sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT(); // SDMMC插槽配置
-    slot_config.width = 1;  // 设置为1线SD模式
+    slot_config.width = 1;  // 设置为1线SD模式，如果硬件支持可以改为4
     slot_config.clk = SD_CLK_IO; 
     slot_config.cmd = SD_CMD_IO;
     slot_config.d0 = SD_DAT0_IO;
@@ -1032,34 +1035,37 @@ void power_music_task(void *pvParameters)
     esp_err_t ret = ESP_OK;
     size_t bytes_write = 0;
     uint8_t *data_ptr = (uint8_t *)music_pcm_start;
-    
-    /* (Optional) Disable TX channel and preload the data before enabling the TX channel,
-     * so that the valid data can be transmitted immediately */
-    ESP_ERROR_CHECK(i2s_channel_disable(i2s_tx_chan));
-    ESP_ERROR_CHECK(i2s_channel_preload_data(i2s_tx_chan, data_ptr, music_pcm_end - data_ptr, &bytes_write));
-    data_ptr += bytes_write;  // Move forward the data pointer
+#if 0
+    // /* (Optional) Disable TX channel and preload the data before enabling the TX channel,
+    //  * so that the valid data can be transmitted immediately */
+    // ESP_ERROR_CHECK(i2s_channel_disable(i2s_tx_chan));
+    // ESP_ERROR_CHECK(i2s_channel_preload_data(i2s_tx_chan, data_ptr, music_pcm_end - data_ptr, &bytes_write));
+    // data_ptr += bytes_write;  // Move forward the data pointer
 
-    /* Enable the TX channel */
-    ESP_ERROR_CHECK(i2s_channel_enable(i2s_tx_chan));
+    // /* Enable the TX channel */
+    // ESP_ERROR_CHECK(i2s_channel_enable(i2s_tx_chan));
     
-    pa_en(1);  // 打开音频输出
-    /* Write music to earphone */
-    ret = i2s_channel_write(i2s_tx_chan, data_ptr, music_pcm_end - data_ptr, &bytes_write, portMAX_DELAY);
-    if (ret != ESP_OK) {
-        /* Since we set timeout to 'portMAX_DELAY' in 'i2s_channel_write'
-            so you won't reach here unless you set other timeout value,
-            if timeout detected, it means write operation failed. */
-        ESP_LOGE(TAG, "[music] i2s write failed, %s", err_reason[ret == ESP_ERR_TIMEOUT]);
-        abort();
-    }
-    if (bytes_write > 0) {
-        ESP_LOGI(TAG, "[music] i2s music played, %d bytes are written.", bytes_write);
-    } else {
-        ESP_LOGE(TAG, "[music] i2s music play failed.");
-        abort();
-    }
+    // pa_en(1);  // 打开音频输出
+    // /* Write music to earphone */
+    // ret = i2s_channel_write(i2s_tx_chan, data_ptr, music_pcm_end - data_ptr, &bytes_write, portMAX_DELAY);
+    // if (ret != ESP_OK) {
+    //     /* Since we set timeout to 'portMAX_DELAY' in 'i2s_channel_write'
+    //         so you won't reach here unless you set other timeout value,
+    //         if timeout detected, it means write operation failed. */
+    //     ESP_LOGE(TAG, "[music] i2s write failed, %s", err_reason[ret == ESP_ERR_TIMEOUT]);
+    //     abort();
+    // }
+    // if (bytes_write > 0) {
+    //     ESP_LOGI(TAG, "[music] i2s music played, %d bytes are written.", bytes_write);
+    // } else {
+    //     ESP_LOGE(TAG, "[music] i2s music play failed.");
+    //     abort();
+    // }
 
-    pa_en(0);  // 关闭音频输出
+    // pa_en(0);  // 关闭音频输出
+
+#endif
+
     xEventGroupSetBits(my_event_group, START_MUSIC_COMPLETED);
 
     vTaskDelete(NULL);
