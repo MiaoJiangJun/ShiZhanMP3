@@ -2,12 +2,12 @@
 # 功能开关 — 将对应变量设为 0 即可关闭该功能，加快编译与烧录速度
 #   关闭某功能后，点击该图标将只显示空白界面
 # ============================================================
-set(FEATURE_ATTITUDE  0)   # 姿态传感器
+set(FEATURE_ATTITUDE  1)   # 姿态传感器
 set(FEATURE_MUSIC     1)   # 音乐播放器
 set(FEATURE_SDCARD    0)   # SD 卡文件浏览
 set(FEATURE_CAMERA    0)   # 摄像头
 set(FEATURE_WIFI      0)   # WiFi 设置
-set(FEATURE_BLUETOOTH 0)   # 蓝牙控制器
+set(FEATURE_BLUETOOTH 1)   # 蓝牙控制器
 # ============================================================
 
 # 基础源文件（始终编译）

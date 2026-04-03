@@ -64,13 +64,7 @@ void ai_prev_music(void)    {}
 void ai_next_music(void)    {}
 void ai_volume_up(void)     {}
 void ai_volume_down(void)   {}
-void ai_open_icon1(void)    {}
-void ai_open_icon2(void)    {}
-void ai_open_icon3(void)    {}
-void ai_open_icon4(void)    {}
-void ai_open_icon5(void)    {}
-void ai_open_icon6(void)    {}
-void ai_tuichu(void)        {}
+/* ai_open_icon1~6 和 ai_tuichu 定义在 ui_main_page.c，始终编译，此处不需要桩 */
 #endif
 
 /* SD 卡 */

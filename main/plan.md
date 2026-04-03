@@ -1,3 +1,354 @@
+# 相机应用拍照保存功能
+
+## 一、背景
+
+屏幕尺寸：320×240。相机当前格式：`PIXFORMAT_RGB565`，QVGA（320×240），预览帧通过 `lv_img_set_src` 直接渲染。
+目标：在现有预览界面基础上调整布局，添加快门按钮，按下后将当前帧以 JPEG 格式保存到 SD 卡 `/sdcard/picture/` 目录，无 SD 卡时弹框提示。
+
+---
+
+## 二、JPEG 编码方案
+
+**使用 `espressif__esp32-camera` 组件内置的 `img_converters.h`，无需额外下载库。**
+
+该头文件位于 `managed_components/espressif__esp32-camera/conversions/include/img_converters.h`，提供：
+
+```c
+// 流式编码（推荐，内存最省）
+bool frame2jpg_cb(camera_fb_t *fb, uint8_t quality, jpg_out_cb cb, void *arg);
+
+// 一次性分配输出缓冲区（需要 free）
+bool frame2jpg(camera_fb_t *fb, uint8_t quality, uint8_t **out, size_t *out_len);
+```
+
+其中 `jpg_out_cb` 签名为：
+```c
+typedef size_t (*jpg_out_cb)(void *arg, size_t index, const void *data, size_t len);
+```
+
+**采用 `frame2jpg_cb` 方案**：将 `FILE *fp` 作为 `arg` 传入，回调中直接 `fwrite`，避免额外的完整 JPEG 缓冲区，节省 PSRAM。
+
+---
+
+## 三、新布局
+
+屏幕 320×240，保持预览全屏（避免画面缩小）。控件以**透明覆盖层**方式叠加：
+
+```
+┌─────────────────────────────────┐ y=0
+│  ◀ (透明返回按钮，左上角)        │  → 保持原样
+│                                 │
+│       相机预览画面 320×240       │
+│                                 │
+│        ●  (快门按钮，底部居中)   │ y≈195
+└─────────────────────────────────┘ y=240
+```
+
+| 元素 | 坐标/尺寸 | 说明 |
+|------|-----------|------|
+| 相机预览 `img_camera` | pos (0,0)，320×240 | 不变 |
+| 返回按钮 `btn_back` | ALIGN_TOP_LEFT，60×30 | 不变 |
+| **快门按钮（新增）** | ALIGN_BOTTOM_MID, 0, -10，60×60 | 圆形，白色半透明 |
+| **拍照状态标签（新增）** | ALIGN_BOTTOM_MID, 0, -75 | 短暂显示"正在保存…"/"已保存" |
+
+---
+
+## 四、新增全局变量
+
+```c
+static volatile bool is_capturing = false;   // 防止快门连击
+static lv_obj_t *label_cam_status = NULL;    // 状态提示标签
+static lv_timer_t *cam_status_timer = NULL;  // 状态标签自动清除 timer
+static int photo_counter = 0;                // 本次开机内的拍照计数（用于文件命名）
+```
+
+---
+
+## 五、SD 卡挂载检测策略
+
+通过 `extern sdmmc_card_t *sdmmc_card` 判断 SD 卡是否已挂；若未挂载则尝试 `bsp_sdcard_mount()`：
+
+```
+if (sdmmc_card == NULL) {
+    ret = bsp_sdcard_mount();
+    if (ret != ESP_OK) → 显示"未插入内存卡"弹框，不保存
+    sd_mounted_by_camera = true;  // 标记：是相机自己挂的，退出时酌情处理
+}
+```
+
+> **注意**：若 SD 卡由相机模块挂载，退出相机应用时不主动卸载（避免影响其他应用后续使用）。若其他应用（音乐/SD卡浏览器）已挂载，直接复用，同样不卸载。
+
+---
+
+## 六、目录创建与文件命名
+
+```c
+// 确保 /sdcard/picture 目录存在
+struct stat st;
+if (stat("/sdcard/picture", &st) != 0) {
+    mkdir("/sdcard/picture", 0755);
+}
+
+// 文件名：picture_001.jpg, picture_002.jpg ...
+// 开机时扫描目录找到最大编号，赋值给 photo_counter（避免覆盖已有文件）
+char filepath[64];
+snprintf(filepath, sizeof(filepath), "/sdcard/picture/picture_%03d.jpg", ++photo_counter);
+```
+
+> `photo_counter` 初始化方式：`camera_event_handler` 调用时扫描 `/sdcard/picture` 目录中已有文件最大序号（若目录不存在则为 0），保证文件不覆盖。
+
+---
+
+## 七、拍照任务流程
+
+快门按钮采用**独立 FreeRTOS 任务**执行，避免阻塞 LVGL 线程：
+
+```
+task_capture_photo:
+1. 设置 is_capturing = true
+2. 显示状态标签 "正在保存..."
+3. 获取当前帧：esp_camera_fb_get() —— 此时预览任务仍在运行，取到的是下一帧
+4. SD 卡挂载检测（见第五节）
+5. 确保 /sdcard/picture 目录存在
+6. 生成文件路径
+7. fopen(filepath, "wb")
+8. frame2jpg_cb(frame, 80, jpg_write_cb, fp)  // quality=80
+9. fclose(fp)
+10. esp_camera_fb_return(frame)
+11. 根据结果更新状态标签："已保存 picture_001.jpg" 或 "保存失败"
+12. 启动 2s timer，timer 到期后清空状态标签
+13. 设置 is_capturing = false
+14. vTaskDelete(NULL)
+```
+
+---
+
+## 八、JPEG 写入回调实现
+
+```c
+static size_t jpg_write_cb(void *arg, size_t index, const void *data, size_t len)
+{
+    FILE *fp = (FILE *)arg;
+    return fwrite(data, 1, len, fp);
+}
+```
+
+---
+
+## 九、"无 SD 卡"弹框设计
+
+使用 LVGL `lv_msgbox_create()`（若 LVGL 版本支持）或手动创建一个带确认按钮的 `lv_obj`：
+
+```
+┌──────────────────────────┐
+│   ⚠ 未插入内存卡          │
+│   请先插入 SD 卡再拍照     │
+│        [  确认  ]         │
+└──────────────────────────┘
+```
+弹框叠加在 `icon_in_obj` 之上，点击确认后删除弹框，不退出相机应用。
+
+---
+
+## 十、预览任务与快门的协调
+
+预览任务 `task_process_camera` 持续轮询 `esp_camera_fb_get()`，快门任务也调用 `esp_camera_fb_get()`。
+由于摄像头配置了 `fb_count = 2`（双帧缓冲），两者可以并发，不需要额外互斥锁。
+快门任务取到帧后调用 `esp_camera_fb_return()` 归还，预览任务不受影响。
+
+---
+
+## 十一、退出逻辑修改
+
+`btn_camback_cb` 设置 `icon_flag = 0`，预览任务检测到退出后负责：
+- 若 `cam_status_timer` 非 NULL → 先删除 timer
+- 删除 `icon_in_obj`（已有逻辑）
+- 关闭摄像头电源（已有逻辑）
+
+---
+
+## 十二、执行步骤
+
+1. 在 `ui_camera.c` 顶部新增全局变量（`is_capturing`、`label_cam_status`、`cam_status_timer`、`photo_counter`）
+2. 新增 `jpg_write_cb()` —— JPEG 流式写入回调
+3. 新增 `init_photo_counter()` —— 扫描目录初始化 `photo_counter`
+4. 新增 `show_no_sdcard_popup()` —— 弹出无 SD 卡提示框
+5. 新增 `task_capture_photo()` —— 拍照保存任务
+6. 新增 `btn_shutter_cb()` —— 快门按钮事件（防连击，启动拍照任务）
+7. 修改 `task_process_camera()` —— 退出时删除状态 timer
+8. 修改 `camera_event_handler()` —— 添加快门按钮 + 状态标签到界面
+
+---
+
+# 相机应用相册浏览功能
+
+## 一、背景
+
+在已有的拍照功能基础上，新增"相册"入口：在相机预览界面添加一个相册按钮，点击后进入照片列表，再点击单张照片可全屏预览。
+
+---
+
+## 二、JPEG 解码方案
+
+**使用 `espressif__esp_jpeg` 组件提供的 `esp_jpeg_decode()`，无需额外库。**
+
+```c
+#include "jpeg_decoder.h"
+
+esp_jpeg_image_cfg_t cfg = {
+    .indata      = jpeg_buf,        // 从文件读入的 JPEG 字节流
+    .indata_size = jpeg_size,
+    .outbuf      = rgb565_buf,      // 解码目标缓冲区（在 PSRAM 分配）
+    .outbuf_size = 320 * 240 * 2,
+    .out_format  = JPEG_IMAGE_FORMAT_RGB565,
+    .out_scale   = JPEG_IMAGE_SCALE_0,
+};
+esp_jpeg_image_output_t out_info;
+esp_jpeg_decode(&cfg, &out_info);    // 解码完成后 out_info.width/height/output_len 有效
+```
+
+解码后将 `rgb565_buf` 放入 `lv_img_dsc_t` 并 `lv_img_set_src()`，即可在 LVGL 上显示。
+
+> **内存估算**：读入 JPEG 文件约 30~60 KB（quality=80 的 320×240）；解码输出 RGB565 固定 320×240×2 = 150 KB。两块内存均从 PSRAM 分配（`heap_caps_malloc(... MALLOC_CAP_SPIRAM)`），不占 DRAM。
+
+---
+
+## 三、界面导航结构
+
+```
+相机预览界面 (icon_in_obj)
+   ├── ◀ 返回主界面
+   ├── ● 快门按钮        ← 已有
+   └── 🖼 相册按钮（新增）
+           │
+           ▼
+   相册浏览覆盖层 (album_obj，叠加在 icon_in_obj 上)
+   ├── ◀ 返回相机预览
+   ├── 标题 "相册"
+   └── 文件列表 (lv_list)：列出 /sdcard/picture/*.jpg
+           │ 点击某一项
+           ▼
+   照片查看覆盖层 (viewer_obj，叠加在 album_obj 上)
+   ├── ◀ 返回相册
+   └── lv_img 全屏显示解码后的照片
+```
+
+所有覆盖层均直接创建在 `lv_scr_act()` 上（或作为 `icon_in_obj` 的子对象），返回时删除对应层，**不退出相机 / 不停止预览任务**。
+
+---
+
+## 四、布局调整（相机预览界面）
+
+在底部加入相册按钮，与快门按钮左右分布：
+
+```
+┌─────────────────────────────────┐ y=0
+│  ◀                              │       返回按钮（左上角）
+│                                 │
+│       相机预览画面 320×240       │
+│                                 │
+│   🖼              ●             │ y≈185  相册按钮（左）  快门按钮（居中）
+└─────────────────────────────────┘ y=240
+```
+
+| 元素 | 新坐标/尺寸 | 变化 |
+|------|------------|------|
+| 快门按钮 | ALIGN_BOTTOM_MID, **+40**, -10，60×60 | 向右偏移 40px |
+| **相册按钮（新增）** | ALIGN_BOTTOM_MID, **-80**, -10，60×60 | 左侧，圆形半透明 |
+| 状态标签 | ALIGN_BOTTOM_MID, +40, -80 | 跟随快门偏移 |
+
+---
+
+## 五、相册浏览覆盖层
+
+### 5.1 UI 构成
+
+```
+album_obj（全屏 lv_obj）
+  ├── 标题栏（40px 高，深色背景）
+  │    ├── ◀ 返回按钮（左，点击删除 album_obj）
+  │    └── "相册" 标题文字（居中）
+  └── 文件列表 lv_list（剩余 200px）
+        每一行：[图标] picture_001.jpg
+```
+
+### 5.2 SD 卡检测
+
+进入相册时先检查 `sdmmc_card != NULL`，若未挂载则弹框提示（复用 `show_no_sdcard_popup()`），不打开相册层。
+
+### 5.3 文件列表加载
+
+扫描 `/sdcard/picture/` 目录，筛选 `.jpg` / `.jpeg` 文件，按文件名排序后逐条加入 `lv_list`（每个按钮的 `user_data` 存文件名字符串，用于后续打开）。
+
+若目录为空则显示"暂无照片"提示标签。
+
+---
+
+## 六、照片查看覆盖层
+
+### 6.1 打开流程（在独立 FreeRTOS 任务中执行，避免阻塞 LVGL）
+
+```
+task_view_photo:
+1. 显示加载提示 "加载中..."
+2. fopen(filepath, "rb") → fread 到 PSRAM 分配的 jpeg_buf
+3. heap_caps_malloc(320*240*2, MALLOC_CAP_SPIRAM) → rgb565_buf
+4. esp_jpeg_decode(&cfg, &out_info)
+5. 解码成功 → 创建 viewer_obj，lv_img_set_src() 显示
+6. 解码失败 → 显示错误提示标签
+7. free(jpeg_buf)，rgb565_buf 在关闭查看器时 free
+8. vTaskDelete(NULL)
+```
+
+### 6.2 UI 构成
+
+```
+viewer_obj（全屏 lv_obj，黑色背景）
+  ├── lv_img（320×240，pos 0,0）← 直接显示解码后的 RGB565
+  └── ◀ 返回按钮（左上角，透明叠加）
+        回调：free(rgb565_buf) → lv_obj_del(viewer_obj)
+```
+
+### 6.3 内存管理
+
+- `jpeg_buf`（PSRAM）：读文件后临时使用，解码后立即 `free`
+- `rgb565_buf`（PSRAM）：持有直到关闭查看器，关闭时在返回按钮回调中 `free`
+- `lv_img_dsc_t` 中的 `.data` 指向 `rgb565_buf`，对象存活期间不能 free
+
+---
+
+## 七、新增全局变量
+
+```c
+static lv_obj_t  *album_obj   = NULL;   // 相册浏览层
+static lv_obj_t  *viewer_obj  = NULL;   // 照片查看层
+static uint8_t   *viewer_rgb_buf = NULL; // 查看器持有的解码缓冲区
+static lv_img_dsc_t viewer_img_dsc;     // 查看器图像描述符
+```
+
+---
+
+## 八、不改动的部分
+
+- 预览任务、快门逻辑不变
+- 退出相机应用逻辑不变（退出时若相册/查看层存在，应先关闭它们，避免悬空指针）
+
+---
+
+## 九、执行步骤
+
+1. 新增全局变量（`album_obj`、`viewer_obj`、`viewer_rgb_buf`、`viewer_img_dsc`）
+2. 新增 `build_album_list()` —— 扫描目录并填充 lv_list
+3. 新增 `btn_album_close_cb()` —— 关闭相册层回调
+4. 新增 `album_file_btn_cb()` —— 点击文件启动查看任务
+5. 新增 `btn_viewer_close_cb()` —— 关闭查看器并 free 缓冲区
+6. 新增 `task_view_photo()` —— 独立任务：读文件 → 解码 → 创建查看层
+7. 新增 `btn_album_open_cb()` —— 相册按钮回调：SD 卡检测 → 创建相册层
+8. 修改 `camera_event_handler()` —— 调整快门按钮位置，添加相册按钮
+9. 修改 `task_process_camera()` 退出段 —— 退出前清理 viewer/album 层
+
+---
+
 # 音乐播放器界面布局调整 + 歌曲进度条
 
 ## 一、背景
