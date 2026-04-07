@@ -5,7 +5,7 @@
 set(FEATURE_ATTITUDE  1)   # 姿态传感器
 set(FEATURE_MUSIC     1)   # 音乐播放器
 set(FEATURE_SDCARD    0)   # SD 卡文件浏览
-set(FEATURE_CAMERA    0)   # 摄像头
+set(FEATURE_CAMERA    1)   # 摄像头
 set(FEATURE_WIFI      0)   # WiFi 设置
 set(FEATURE_BLUETOOTH 1)   # 蓝牙控制器
 # ============================================================
