@@ -1,304 +1,417 @@
 
-# 视频录制添加音频（AVI MJPEG + PCM 双流）
+# 相册视频播放功能添加计划
 
-## 一、方案概述
-
-在已实现的无声 AVI MJPEG 录制基础上，增加 ES7210 ADC 麦克风采集通道，将 PCM 音频以 **`01wb`** 块与视频帧交错写入同一 AVI 文件，形成标准 AVI 双流（视频流 `00dc` + 音频流 `01wb`）。播放器（VLC、Windows 媒体播放器、安卓相册）通过 AVI 头部的双 strl 描述自动同步音视频。
-
-无需外部转封装，无需额外存储空间，已有的无声 `.avi` 录制逻辑只需：
-1. 扩展 AVI 文件头（新增音频 strl：+100 字节）
-2. 每帧视频写完后，把对应帧时间窗口内的 PCM 音频追加为 `01wb` 块
-3. Finalize 时回填音频流的 `dwLength`
+> 本文档为新功能计划，旧录制计划（AVI+Audio）已实现，保留于下方供参考。
 
 ---
 
-## 二、硬件驱动分析（引脚冲突审查结论）
+## 一、功能概述
 
-### 2.1 WavSample 与项目现有音频系统的引脚对比
-
-| 引脚 | WavSample（新建 I2S TDM） | 项目现有（`bsp_codec_init` 占用） | 冲突？ |
-|------|--------------------------|----------------------------------|--------|
-| GPIO38 | ES7210 MCK（新建） | `GPIO_I2S_MCLK`，I2S1 TX+RX | ✅ **完全冲突** |
-| GPIO14 | ES7210 BCK（新建） | `GPIO_I2S_SCLK`，I2S1 TX+RX | ✅ **完全冲突** |
-| GPIO13 | ES7210 WS（新建） | `GPIO_I2S_LRCK`，I2S1 TX+RX | ✅ **完全冲突** |
-| GPIO12 | ES7210 DI（新建） | `GPIO_I2S_SDIN`，I2S1 RX | ✅ **完全冲突** |
-| I2S1 外设 | `i2s_new_channel(I2S_NUM_AUTO)` 会占用 | `BSP_I2S_NUM = I2S_NUM_1` 已占用 | ✅ **完全冲突** |
-| ES7210 I2C(0x41) | 重新注册 | `bsp_audio_codec_microphone_init()` 已注册 | ✅ **重复注册崩溃** |
-
-### 2.2 根本原因与正确结论
-
-`main.c` 启动时 `bsp_codec_init()` 已完成：
-- `I2S_NUM_1` 的 TX（扬声器）+ RX（麦克风）双向通道已创建并 **enable**
-- ES7210 通过 I2C 完成寄存器配置，`record_dev_handle` 已 `esp_codec_dev_open`
-- `bsp_get_feed_data(true, buf, len)` **随时可调用**，返回 4 声道 × 16-bit 原始 PCM
-
-**结论：完全不需要创建任何新 I2S 通道或重新配置 ES7210。计划第八节中所有 `mic_init/deinit`、`es7210_write_reg`、`mic_es7210_configure`、I2S TDM 初始化代码全部删除，改为直接调用 `bsp_get_feed_data()`。**
-
-### 2.3 修正后的音频参数
-
-| 参数 | 值 | 来源 |
-|------|-----|------|
-| 采样率 | **16000 Hz** | `CODEC_DEFAULT_SAMPLE_RATE`，`bsp_codec_set_fs` 已配置 |
-| 声道（I2S 输出） | **4 声道**（ES7210 四路 ADC 交错） | `ADC_I2S_CHANNEL = 4` |
-| AVI 写入声道 | **2 声道（立体声）** | 取 CH0（MIC1）+ CH1（MIC2），跳过 CH2/CH3 |
-| 位宽 | **16-bit** | `CODEC_DEFAULT_BIT_WIDTH` |
-| 块对齐（AVI） | 4 字节 | = 2ch × 2B |
-| PCM 字节率（AVI） | 16000 × 4 = **64 KB/s** | 1 分钟 ≈ 3.8 MB |
-| 读取缓冲单元 | 4 声道 × 256 采样 = 2048 字节 | `bsp_get_feed_data` 每次调用 |
-| 提取后立体声单元 | 2 声道 × 256 采样 = 1024 字节 | 送入 StreamBuffer |
+相册（`build_album_list` / `btn_album_open_cb`）目前只显示 JPEG 照片。  
+本次在 `ui_camera.c` 中新增视频播放能力：
+1. 相册列表同时显示 `.avi` 视频文件（`LV_SYMBOL_VIDEO` 图标区别照片）
+2. 点击视频文件进入全屏播放界面（MJPEG 逐帧解码 + PCM 音频输出）
+3. 播放界面包含：视频画面、退出按钮、进度条（可拖动 seek）、音量加减按钮（点击弹出当前音量标签）
 
 ---
 
-## 三、音频参数
+## 二、AVI 格式兼容性确认
 
-| 参数 | 取值 | 说明 |
-|------|------|------|
-| 采样率 | **16000 Hz** | 人声清晰，文件大小合理（vs 48kHz 节省 1/3 空间） |
-| 声道 | **2（立体声）** | TDM 双槽天然输出立体声 |
-| 位宽 | **16-bit PCM** | I2S 原生输出，无需转换 |
-| 块对齐 | 4 字节 | = 2ch × 2B |
-| 每视频帧对应音频字节 | 16000×4/15 ≈ **4267 字节** | 15fps 下每帧音频窗口 |
-| StreamBuffer 大小 | **32 KB** | ≈ 500ms 缓冲，足覆盖 7 个视频帧 |
+录制的 AVI 格式完全已知，直接复用现有宏：
 
----
+| 宏/偏移 | 值 | 用途 |
+|---------|-----|------|
+| `AVI_AVIH_OFFSET + 16` | 48 | 读取 `dwTotalFrames`（总帧数） |
+| `AVI_AVIH_OFFSET` | 32 | 读取 `dwMicroSecPerFrame`（帧间隔，推算 FPS） |
+| `AVI_AUDIO_STRH_OFFSET + 24` | 256 | 读取音频 `dwRate`（=8000） |
+| `AVI_MOVI_OFFSET + 12` | 324 | 第一个数据 chunk 起始偏移 |
+| `00dc` | FOURCC | MJPEG 视频帧 chunk |
+| `01wb` | FOURCC | PCM 音频 chunk（16-bit, 2ch, 8kHz） |
 
-## 四、扩展后 AVI 文件头布局（324 字节）
-
-原无声版头部为 224 字节（1 个 strl），新版增加音频 strl 后共 324 字节。**视频相关偏移完全不变**，只新增音频部分并将 `AVI_MOVI_OFFSET` 从 212 改为 312。
-
-```
-偏移    内容
-──────────────────────────────────────────────────
-0       "RIFF"
-4       [size 占位]                   ← AVI_RIFF_SIZE_OFFSET = 4
-8       "AVI "
-12      LIST hdrl  size=292
-20        "hdrl"
-24        avih  size=56
-32          avih 数据（56B）          ← AVI_AVIH_OFFSET = 32
-              +16 = offset 48  dwTotalFrames 占位
-              +24 = offset 56  dwStreams = 2（从1改为2）
-88        LIST strl（视频）size=116
-96          "strl"
-100         strh size=56
-108           strh 视频数据（56B）   ← AVI_STRH_VIDEO_OFFSET = 108（不变）
-                +32 = offset 140  dwLength 占位
-164         strf size=40
-172           BITMAPINFOHEADER（40B）
-─── 视频部分结束 @ 212 ───────────
-212      LIST strl（音频）size=92     ← 新增音频块
-220        "strl"
-224        strh size=56
-232          strh 音频数据（56B）    ← AVI_AUDIO_STRH_OFFSET = 232（新增）
-               +0  "auds"
-               +4  fccHandler = PCM(0x0001)
-               +20 dwScale = 1
-               +24 dwRate  = 16000
-               +32 = offset 264  dwLength 占位  ← AVI_AUDIO_STRH_LENGTH = 264
-               +44 dwSampleSize = 4
-288        strf size=16
-296          PCMWAVEFORMAT（16B）
-               wFormatTag=1, nChannels=2
-               nSamplesPerSec=16000, nAvgBytesPerSec=64000
-               nBlockAlign=4, wBitsPerSample=16
-─── 音频部分结束 @ 312 ──────────
-312      LIST movi  size=[占位]       ← AVI_MOVI_OFFSET = 312（原212，+100）
-320        "movi"
-324      ← 第一帧数据起始（原224）
-```
-
-**需新增/修改的宏：**
-```c
-// 修改：
-#define AVI_MOVI_OFFSET          312   // 原 212
-// 新增：
-#define AVI_AUDIO_STRH_OFFSET    232
-#define AVI_AUDIO_STRH_LENGTH    264   // AVI_AUDIO_STRH_OFFSET + 32
-#define AVI_AUDIO_SAMPLE_RATE    16000
-#define AVI_AUDIO_CHANNELS       2
-#define AVI_AUDIO_BITS           16
-#define AVI_AUDIO_BLOCK_ALIGN    4     // = CHANNELS × BITS / 8
-#define AVI_AUDIO_BYTE_RATE      64000 // = SAMPLE_RATE × BLOCK_ALIGN
-#define AVI_AUDIO_BUF_SIZE       (32 * 1024)
-```
+无需新增 AVI 解析库，直接顺序读取 LIST movi 后的 chunk 流即可。
 
 ---
 
-## 五、帧交错写入顺序
-
-每个视频帧时间窗口（67ms @ 15fps）写入如下结构：
-```
-[00dc][jpg_size][...JPEG 数据...][对齐]    ← 视频帧（同现有逻辑）
-[01wb][pcm_size][...PCM 数据... ][对齐]    ← 从 StreamBuffer 取出约 4267 字节
-```
-
-音频块大小 = `(实际从 StreamBuffer 读取到的字节数 / BLOCK_ALIGN) × BLOCK_ALIGN`（按块对齐截断）。
-
----
-
-## 六、线程模型
-
-```
-Core 0 — task_audio_record（优先级 6，4KB 栈）
-  └─ 持续 i2s_channel_read → xStreamBufferSend（超时 0 即丢弃防死锁）
-          ↓ StreamBuffer（32KB）
-Core 1 — task_process_camera（优先级 5，6KB 栈，不变）
-  ├─ 每帧写视频 00dc
-  └─ 每帧后 xStreamBufferReceive → 写音频 01wb
-```
-
-音频任务独占 I2S 读，视频任务独占 SD 卡写，通过 StreamBuffer 解耦，无互斥锁竞争。
-
----
-
-## 七、新增全局变量（精简版）
+## 三、新增全局变量
 
 ```c
-static StreamBufferHandle_t audio_stream_buf  = NULL;
-static TaskHandle_t         audio_task_handle = NULL;
-static uint32_t             rec_audio_samples = 0;     // 已写音频采样块数（立体声帧数）
-// 音频任务使用 static 区缓冲避免占用任务栈
-static int16_t  s_raw4ch_buf[4 * 256];    // 4声道原始读取缓冲（2048B，BSS段）
-static int16_t  s_stereo_buf[2 * 256];    // 提取后立体声缓冲（1024B，BSS段）
-static uint8_t  s_audio_drain_buf[6 * 1024]; // 视频任务排空 StreamBuffer 用（BSS段）
-```
+// ---- 视频播放器 ----
+typedef enum { VID_IDLE, VID_PLAYING, VID_PAUSED, VID_STOPPING } vid_state_t;
+static volatile vid_state_t vid_state         = VID_IDLE;
+static char                 vid_filepath[64];  // 待播放文件路径
+static uint32_t             vid_total_frames   = 0;      // avih.dwTotalFrames
+static volatile uint32_t    vid_cur_frame      = 0;      // 已播放帧计数
+static uint32_t             vid_usec_per_frame = 66667;  // 帧间隔（微秒）
+static uint32_t             vid_audio_rate     = 8000;   // 音频采样率
+static uint8_t              g_video_volume     = 50;     // 当前音量 0-100
 
-**删除**：`mic_i2s_chan`、`mic_es7210_dev`（不再需要，驱动已由 BSP 接管）。
+// idx1 帧偏移表（播放侧，仅存视频帧在文件中的偏移）
+// 每条 4 字节，5分钟@15fps ≈ 4500帧 ≈ 18KB，从 PSRAM 分配
+static uint32_t *vid_frame_offsets = NULL;  // vid_frame_offsets[i] = 该帧相对 AVI_MOVI_OFFSET 的偏移
+
+// 任务与缓冲
+static TaskHandle_t          vid_decode_task = NULL;  // MJPEG 解码任务句柄
+static TaskHandle_t          vid_audio_task  = NULL;  // 音频输出任务句柄
+static StreamBufferHandle_t  vid_audio_buf   = NULL;  // 音频 StreamBuffer（8KB）
+static uint8_t              *vid_rgb_buf     = NULL;  // RGB565 解码输出（PSRAM，150KB）
+
+// LVGL UI
+static lv_obj_t    *vid_viewer_obj      = NULL;  // 全屏播放器容器
+static lv_obj_t    *vid_img_obj         = NULL;  // 视频帧 lv_img
+static lv_img_dsc_t vid_img_dsc;
+static lv_obj_t    *vid_progress_slider = NULL;  // 进度条（0-1000）
+static lv_obj_t    *vid_vol_popup       = NULL;  // 音量弹出标签
+static lv_timer_t  *vid_vol_timer       = NULL;  // 音量标签自动隐藏定时器
+static lv_timer_t  *vid_progress_timer  = NULL;  // 进度条定时刷新（每200ms）
+
+// seek 请求（解码任务检测）
+static volatile bool     vid_seek_requested    = false;
+static volatile uint32_t vid_seek_target_frame = 0;
+
+// ---- idx1 录制侧（写入时积累，finalize 时一次性写入文件尾）----
+typedef struct {
+    uint8_t  ckid[4];    // "00dc" 或 "01wb"
+    uint32_t dwFlags;    // 0x10=KEYFRAME（视频帧），0x00（音频）
+    uint32_t dwOffset;   // chunk 起始相对 AVI_MOVI_OFFSET 的偏移（字节）
+    uint32_t dwLength;   // chunk 数据大小（不含 header 和对齐字节）
+} avi_idx1_entry_t;      // 16 字节/条
+
+static avi_idx1_entry_t *s_idx1_buf      = NULL;  // PSRAM，录制期间积累索引
+static uint32_t          s_idx1_count    = 0;     // 已写条目数
+static uint32_t          s_idx1_capacity = 0;     // 已分配条目上限
+#define IDX1_MAX_ENTRIES  10000   // 5min@15fps: ~4500视频+~4500音频 = 约9000条，留余量
+```
 
 ---
 
-## 八、关键函数设计（修正版）
+## 四、UI 布局（320×240 屏）
 
-### 8.1 ~~ES7210 寄存器直写初始化~~ → 删除
-
-`bsp_codec_init()` 在 `main.c` 启动时已完成全部初始化，**本节所有 `es7210_write_reg`、`mic_es7210_configure`、`mic_init`、`mic_deinit` 函数均不需要实现**。
-
-### 8.2 `task_audio_record()`（直接调用 BSP 接口）
-
-```c
-static void task_audio_record(void *arg)
-{
-    ESP_LOGI(TAG, "Audio task started on core %d", xPortGetCoreID());
-
-    while (rec_state == REC_RECORDING) {
-        // 读取 4 声道原始 PCM：256 采样点 × 4ch × 2B = 2048 字节
-        // bsp_get_feed_data 内部调用 esp_codec_dev_read，已由 bsp_codec_init 打开
-        esp_err_t ret = bsp_get_feed_data(true, s_raw4ch_buf, sizeof(s_raw4ch_buf));
-        if (ret != ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(5));
-            continue;
-        }
-
-        // 提取 CH0（MIC1/左）和 CH1（MIC2/右），跳过 CH2/CH3
-        // 4 声道交错排列：[ch0][ch1][ch2][ch3] × 256
-        for (int i = 0; i < 256; i++) {
-            s_stereo_buf[2 * i]     = s_raw4ch_buf[4 * i];      // 左声道
-            s_stereo_buf[2 * i + 1] = s_raw4ch_buf[4 * i + 1];  // 右声道
-        }
-
-        // 送入 StreamBuffer（timeout=0：满时丢弃，防止阻塞视频任务）
-        xStreamBufferSend(audio_stream_buf, s_stereo_buf, sizeof(s_stereo_buf), 0);
-    }
-
-    audio_task_handle = NULL;
-    ESP_LOGI(TAG, "Audio task exiting");
-    vTaskDelete(NULL);
-}
+```
++----------------------------------+  y=0
+|                                  |
+|    视频帧画面区 (320 × 200)      |
+|    lv_img，铺满此区域            |
+|                                  |
++----------------------------------+  y=200
+| [<退出]  [==进度条========]  [-][+] | h=20（y=200~220）
+| 半透明黑色底栏，纵向居中          |
++----------------------------------+  y=220
+|       （底栏延伸区，20px）        | h=20（y=220~240）
++----------------------------------+  y=240
+        ↑ 音量弹出标签：
+        点击 [-]/[+] 时在底栏上方弹出
+        "音量: XX"，2秒后自动隐藏
 ```
 
-### 8.3 `avi_write_header()` 修改要点
+**控件尺寸参考**：
+- 退出按钮：50×40，`LV_ALIGN_BOTTOM_LEFT(0, 0)`
+- 进度 slider：宽 190px，高 20px，居中对齐
+- 音量减 `[-]`：34×40，右侧 -68 偏移
+- 音量加 `[+]`：34×40，右侧 -34 偏移（`LV_ALIGN_BOTTOM_RIGHT`）
+- 音量弹出标签：`lv_label`，初始 `LV_OBJ_FLAG_HIDDEN`，位于 slider 上方约 y=178
 
-- `avih.dwStreams` 改为 **2**
-- hdrl LIST size 改为 **292**（原 192）
-- 在视频 strl（124B）之后追加音频 strl（100B）：
-  - `strh auds`：`dwScale=1`、`dwRate=16000`、`dwSampleSize=4`、`dwLength=0`（占位）
-  - `strf PCMWAVEFORMAT`：16 字节（无 cbSize）
-- `movi LIST` 偏移从 212 → **312**
+---
 
-### 8.4 `avi_finalize()` 修改要点
+## 五、任务设计
 
-在已有的视频回填逻辑之后追加：
-```c
-// 回填 audio strh.dwLength（总立体声采样数）
-fseek(avi_fp, AVI_AUDIO_STRH_LENGTH, SEEK_SET);
-write_u32le(avi_fp, rec_audio_samples);
+### 5.1 解码任务 `task_video_decode()`（Core 1，优先级 5）
+
+```
+① fopen(vid_filepath)
+② 读取 AVI 头：总帧数、帧间隔、音频采样率
+   fseek(fp, AVI_AVIH_OFFSET,      SEEK_SET); fread → dwMicroSecPerFrame
+   fseek(fp, AVI_AVIH_OFFSET + 16, SEEK_SET); fread → dwTotalFrames
+   fseek(fp, AVI_AUDIO_STRH_OFFSET + 24, SEEK_SET); fread → vid_audio_rate
+③ 读取 idx1 索引，建立 vid_frame_offsets 表：
+   // 扫描 movi 列表之后找到 "idx1" chunk
+   fseek(fp, AVI_MOVI_OFFSET + 4, SEEK_SET); fread → movi_size
+   fseek(fp, AVI_MOVI_OFFSET + 8 + movi_size, SEEK_SET);  // 跳过 movi 到 idx1
+   // 读 "idx1" FOURCC + size，分配 vid_frame_offsets[vid_total_frames]
+   // 遍历 idx1 条目，只提取 ckid=="00dc" 的 dwOffset 填入 vid_frame_offsets
+④ bsp_codec_set_fs(vid_audio_rate, 16, I2S_SLOT_MODE_STEREO)
+   bsp_codec_mute_set(false)
+   bsp_codec_volume_set(g_video_volume, NULL)
+⑤ 创建 vid_audio_buf（8KB StreamBuffer）
+⑥ xTaskCreatePinnedToCore(task_video_audio, ...)  // Core 0，优先级 6
+⑦ fseek(fp, 324, SEEK_SET)   // 定位到第一个 chunk
+⑧ 循环：
+   a. 读取 chunk FOURCC + size
+   b. "00dc"：
+        - malloc jpg_buf（chunk_size）
+        - fread 读取 JPEG 数据
+        - free(jpg_buf) 后用 vid_rgb_buf 接收解码输出
+        - esp_jpeg_decode → RGB565 写入 vid_rgb_buf
+        - lvgl_port_lock → lv_img_set_src(vid_img_obj, &vid_img_dsc) → lvgl_port_unlock
+        - vid_cur_frame++
+        - 帧间距控制：vTaskDelay 补足 usec_per_frame / 1000 ms
+   c. "01wb"：
+        - fread PCM → xStreamBufferSend(vid_audio_buf, ..., 100ms timeout)
+        - AVI 2B 对齐跳过
+   d. 其他 FOURCC：fseek 跳过
+   e. 检测 vid_seek_requested：执行 seek（见六）
+   f. 检测 vid_state == VID_STOPPING 或 VID_PAUSED：
+        PAUSED 时循环等待；STOPPING 时 break
+
+⑧ 清理：fclose → vid_state = VID_STOPPING → 等待音频任务退出
+   → vStreamBufferDelete(vid_audio_buf)
+   → bsp_codec_mute_set(true)
+   → LVGL 删除 viewer_obj（lvgl_port_lock 保护）
+   → vid_decode_task = NULL → vTaskDelete
 ```
 
-### 8.5 `task_process_camera()` 帧循环修改
+### 5.2 音频输出任务 `task_video_audio()`（Core 0，优先级 6）
 
 ```c
-// 写视频帧 00dc 后立即排空音频 StreamBuffer 写 01wb
-if (rec_state == REC_RECORDING && avi_fp != NULL) {
-    // ...（原有帧率控制 + 00dc 写入不变）
-
-    // 排空 StreamBuffer 中积累的立体声 PCM 数据
-    size_t avail  = xStreamBufferBytesAvailable(audio_stream_buf);
-    size_t to_get = (avail > sizeof(s_audio_drain_buf)) ? sizeof(s_audio_drain_buf) : avail;
-    if (to_get >= (size_t)AVI_AUDIO_BLOCK_ALIGN) {
-        size_t got = xStreamBufferReceive(audio_stream_buf, s_audio_drain_buf, to_get, 0);
-        got = (got / AVI_AUDIO_BLOCK_ALIGN) * AVI_AUDIO_BLOCK_ALIGN;  // 块对齐截断
-        if (got > 0) {
-            write_fourcc(avi_fp, "01wb");
-            write_u32le(avi_fp, (uint32_t)got);
-            fwrite(s_audio_drain_buf, 1, got, avi_fp);
-            if (got & 1u) fputc(0, avi_fp);  // AVI 2 字节对齐
-            rec_audio_samples += got / AVI_AUDIO_BLOCK_ALIGN;
-        }
+while (vid_state != VID_STOPPING) {
+    if (vid_state == VID_PAUSED) { vTaskDelay(20ms); continue; }
+    uint8_t chunk[2048];
+    size_t got = xStreamBufferReceive(vid_audio_buf, chunk, sizeof(chunk), 100ms);
+    if (got > 0) {
+        size_t written;
+        bsp_i2s_write(chunk, got, &written, 200ms);
     }
 }
-```
-
-### 8.6 `btn_record_cb()` 修改（开始录制分支，精简版）
-
-在 `fopen → avi_write_header` 之后，`rec_state = REC_RECORDING` 之前，新增：
-```c
-// 创建音频 StreamBuffer（32KB，>500ms 缓冲）
-audio_stream_buf  = xStreamBufferCreate(AVI_AUDIO_BUF_SIZE, 1);
-rec_audio_samples = 0;
-// 启动音频采集任务（Core 0，优先级 6）
-// 注：不需要任何 I2S/ES7210 初始化，bsp_codec_init 已在启动时完成
-xTaskCreatePinnedToCore(task_audio_record, "task_audio_rec",
-                        4 * 1024, NULL, 6, &audio_task_handle, 0);
-```
-
-在 FINALIZING 处理中（task_process_camera），新增：
-```c
-// 等待音频任务退出（rec_state 已置 FINALIZING，音频任务循环自动结束）
-while (audio_task_handle != NULL) { vTaskDelay(pdMS_TO_TICKS(10)); }
-// 销毁 StreamBuffer（不需要 mic_deinit，BSP 设备保持常开）
-if (audio_stream_buf != NULL) {
-    vStreamBufferDelete(audio_stream_buf);
-    audio_stream_buf = NULL;
-}
-// 回填头部并关文件
-avi_finalize();
+vid_audio_task = NULL;
+vTaskDelete(NULL);
 ```
 
 ---
 
-## 九、文件修改列表
+## 六、进度 Seek 实现（idx1 索引直查）
 
-| 文件 | 修改内容 |
+录制时已在文件尾写入标准 `idx1` 索引块（见第十四节），播放侧在 `task_video_decode` 启动时一次性将所有 `00dc` 条目的 `dwOffset` 读入 `vid_frame_offsets[]`，seek 时 **O(1)** 直接定位：
+
+```c
+// 在解码循环内检测到 vid_seek_requested 时执行：
+uint32_t tgt = vid_seek_target_frame;
+if (tgt >= vid_total_frames) tgt = vid_total_frames - 1;
+
+// 直接从索引表取偏移，换算为文件绝对位置
+long chunk_pos = (long)(AVI_MOVI_OFFSET + vid_frame_offsets[tgt]);
+fseek(fp, chunk_pos, SEEK_SET);
+
+// 清空音频 StreamBuffer 防止残留杂音
+vStreamBufferDelete(vid_audio_buf);
+vid_audio_buf = xStreamBufferCreate(8 * 1024, 1);
+
+vid_cur_frame = tgt;
+vid_seek_requested = false;
+```
+
+**优点**：
+- 无 MJPEG 帧大小不均导致的估算偏差，帧精确定位
+- 无需任何扫描循环，seek 延迟 < 1ms
+- 代码量比线性扫描方案减少约 60 行
+
+---
+
+## 七、进度条定时刷新
+
+注册 LVGL timer（200ms），在 LVGL 上下文中（无需加锁）更新 slider：
+```c
+static void vid_progress_timer_cb(lv_timer_t *t) {
+    if (!vid_progress_slider || vid_total_frames == 0) return;
+    int progress = (int)((int64_t)vid_cur_frame * 1000 / vid_total_frames);
+    lv_slider_set_value(vid_progress_slider, progress, LV_ANIM_ON);
+}
+```
+
+---
+
+## 八、音量控制逻辑
+
+```c
+static void show_vid_vol_popup(void) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "音量: %d", (int)g_video_volume);
+    lv_label_set_text(vid_vol_popup, buf);
+    lv_obj_clear_flag(vid_vol_popup, LV_OBJ_FLAG_HIDDEN);
+    if (vid_vol_timer) lv_timer_del(vid_vol_timer);
+    vid_vol_timer = lv_timer_create(vid_vol_timer_cb, 2000, NULL);
+    lv_timer_set_repeat_count(vid_vol_timer, 1);  // 只触发一次
+}
+
+static void btn_vid_vol_minus_cb(lv_event_t *e) {
+    if (g_video_volume >= 10) g_video_volume -= 10;
+    else g_video_volume = 0;
+    bsp_codec_volume_set(g_video_volume, NULL);
+    show_vid_vol_popup();
+}
+
+static void btn_vid_vol_plus_cb(lv_event_t *e) {
+    if (g_video_volume <= 90) g_video_volume += 10;
+    else g_video_volume = 100;
+    bsp_codec_volume_set(g_video_volume, NULL);
+    show_vid_vol_popup();
+}
+```
+
+---
+
+## 九、退出与清理 `btn_vid_back_cb()`
+
+```c
+static void btn_vid_back_cb(lv_event_t *e) {
+    vid_state = VID_STOPPING;
+    // 不在 LVGL 事件中等待任务退出（会阻塞 LVGL），
+    // 解码任务检测到 VID_STOPPING 后自行清理删除 viewer_obj
+    // 此处不做阻塞等待
+}
+```
+
+解码任务退出时在任务内部负责：
+1. 发送 VID_STOPPING → 音频任务退出
+2. `lvgl_port_lock` → `lv_obj_del(vid_viewer_obj)` → `lvgl_port_unlock`
+3. 清理 timer、释放缓冲、`vid_viewer_obj = NULL`
+4. `view_task_running = false`（复用已有标志通知 `task_process_camera` 可以退出）
+
+---
+
+## 十、`build_album_list()` 修改
+
+```c
+// 扫描时追加 .avi 文件分支：
+if (strcmp(ext, ".avi") == 0 || strcmp(ext, ".AVI") == 0) {
+    lv_obj_t *btn = lv_list_add_btn(list, LV_SYMBOL_VIDEO, ent->d_name);
+    lv_obj_add_event_cb(btn, album_video_btn_cb, LV_EVENT_CLICKED, NULL);
+    has_items = true;
+}
+```
+
+新增 `album_video_btn_cb()` → 记录 `vid_filepath` → `open_video_player()`
+
+---
+
+## 十一、`open_video_player()` 函数
+
+1. 检查 `view_task_running` 防重入
+2. 分配 `vid_rgb_buf`（150KB PSRAM）
+3. 创建全屏 `vid_viewer_obj`（黑色背景）
+4. 创建 `vid_img_obj`（320×200，y=0）
+5. 初始化 `vid_img_dsc`（同 `viewer_img_dsc` 格式）
+6. 创建底部控制栏（半透明黑色容器，高40px，y=200）：
+   - 退出按钮、进度 slider、音量减/加按钮
+7. 创建音量弹出标签（初始隐藏，y≈178）
+8. 注册 `vid_progress_timer`（200ms）
+9. 初始化播放状态变量
+10. `view_task_running = true`
+11. `xTaskCreatePinnedToCore(task_video_decode, "task_video_dec", 12*1024, NULL, 5, &vid_decode_task, 1)`
+
+---
+
+## 十二、文件修改摘要
+
+### 播放侧（新增）
+
+| 位置 | 修改内容 |
 |------|---------|
-| `main/idf_component.yml` | *无需添加 es7210 组件*（直接写寄存器，依赖已有 driver/i2c_master.h） |
-| `main/ui_camera.c` | 修改 `AVI_MOVI_OFFSET`；新增音频宏；新增 `mic_init/deinit`、`mic_es7210_configure`、`es7210_write_reg`、`task_audio_record`；修改 `avi_write_header`、`avi_finalize`、`task_process_camera`、`btn_record_cb` |
-| `main/CMakeLists.txt` | 无需修改 |
-| `sdkconfig` | 无需修改（`driver/i2s_tdm.h` 由已有 I2S 模块提供） |
+| 全局变量区（`ui_camera.c` 顶部） | 新增视频播放器状态、idx1 条目结构体及录制缓冲、LVGL 对象、任务句柄等变量 |
+| `build_album_list()` | 增加 `.avi` 扫描分支 |
+| `album_video_btn_cb()` | 新增，记录路径并进入播放器 |
+| `open_video_player()` | 新增，创建全屏播放 UI |
+| `task_video_decode()` | 新增，读 idx1 建表 + AVI 顺序解析 + MJPEG 解码 + 帧显示 |
+| `task_video_audio()` | 新增，StreamBuffer → bsp_i2s_write |
+| `btn_vid_back_cb()` | 新增，标记 VID_STOPPING |
+| `btn_vid_vol_plus/minus_cb()` | 新增，音量增减 |
+| `show_vid_vol_popup()` / `vid_vol_timer_cb()` | 新增，音量弹出 |
+| `vid_progress_timer_cb()` | 新增，进度刷新 |
+| `vid_progress_slider_cb()` | 新增，进度拖动 seek（O(1) 索引查表） |
+
+### 录制侧（修改，以支持 idx1）
+
+| 位置 | 修改内容 |
+|------|---------|
+| 全局变量区 | 新增 `avi_idx1_entry_t`、`s_idx1_buf`、`s_idx1_count`、`s_idx1_capacity`、`IDX1_MAX_ENTRIES` |
+| `avi_write_header()` | `avih.dwFlags` 由 `0` 改为 `0x10`（`AVIF_HASINDEX`），其余不变 |
+| `task_record_write()` | 每次成功写入 `00dc` 或 `01wb` chunk 后，追加一条 `s_idx1_buf[]` 记录 |
+| `btn_record_cb()` 开始录制分支 | 分配 `s_idx1_buf`（PSRAM，160KB），初始化 `s_idx1_count=0` |
+| `avi_finalize()` | 末尾追加写入 `idx1` chunk（`"idx1"` + size + entries），然后释放 `s_idx1_buf` |
 
 ---
 
-## 十、执行步骤
+## 十三、关键注意事项
 
-1. 修改 `ui_camera.c` 顶部宏（`AVI_MOVI_OFFSET` 212→312，新增音频常量）
-2. 新增全局变量（`mic_i2s_chan`、`mic_es7210_dev`、`audio_stream_buf`、`audio_task_handle`、`rec_audio_samples`、`s_audio_drain_buf`）
-3. 实现 `es7210_write_reg()` 和 `mic_es7210_configure()` —— 寄存器直写初始化
-4. 实现 `mic_init()` —— I2C 设备注册 + I2S TDM 通道初始化
-5. 实现 `mic_deinit()` —— 停止 I2S 通道、移除 I2C 设备
-6. 实现 `task_audio_record()` —— 持续读 I2S → 写 StreamBuffer
-7. 修改 `avi_write_header()` —— 扩展音频 strl，hdrl size 改 292，movi 偏移改 312
-8. 修改 `avi_finalize()` —— 追加音频 `dwLength` 回填
-9. 修改 `task_process_camera()` 录制分支 —— 每帧后排空 StreamBuffer 写 `01wb`；FINALIZING 时等待音频任务退出、mic_deinit、删除 StreamBuffer
-10. 修改 `btn_record_cb()` —— 开始录制时创建 StreamBuffer + mic_init + 创建音频任务
-11. 编译验证，烧录测试；若录音静音或噪声大，调整 `mic_es7210_configure()` 中增益寄存器值
+1. **内存**：
+   - 录制侧：`s_idx1_buf` 160KB（PSRAM），仅录制期间存在，finalize 后立即释放
+   - 播放侧：`vid_rgb_buf` 150KB（PSRAM）+ `vid_frame_offsets` ~18KB（PSRAM）+ `vid_audio_buf` 8KB
+   - MJPEG 帧临时 buf 逐帧 malloc/free，峰值约 30KB
+   - 合计峰值约 206KB PSRAM，设备有 8MB 无压力
+2. **I2S 配置冲突**：播放视频时需调 `bsp_codec_set_fs(8000, 16, STEREO)` 重配音频输出；不允许同时录制和播放视频（相册打开时相机处于 IDLE 状态，不会并发）
+3. **view_task_running**：视频播放任务退出时需将此标志置 false，`task_process_camera` 退出时会等待它
+4. **暂停时 I2S 静音**：`VID_PAUSED` 状态下音频任务停止读取 StreamBuffer，I2S 会输出静默（DMA buffer 耗尽后自动静音，ESP-IDF 行为）
+5. **idx1 dwOffset 约定**：`dwOffset = 该 chunk "FOURCC" 字段在文件中的绝对偏移 - AVI_MOVI_OFFSET`，与 VLC/Windows Media Player 的读取规范一致
+6. **旧文件兼容**：已录制的无 idx1 的旧 AVI 文件，`task_video_decode` 在读 idx1 失败时自动降级为顺序播放（不支持 seek），无需额外处理
 
 ---
+
+## 十四、录制侧 idx1 改动详解
+
+### 14.1 `avi_write_header()` — avih.dwFlags 修改
+
+将第 `dwFlags` 字段由 `0` 改为 `0x10`（`AVIF_HASINDEX`），告知播放器文件末尾有 idx1。
+
+```c
+// 修改前：
+write_u32le(fp, 0);           // dwFlags
+// 修改后：
+write_u32le(fp, 0x10);        // dwFlags = AVIF_HASINDEX
+```
+
+### 14.2 `task_record_write()` — 写 chunk 后追加索引条目
+
+每次成功写入 `00dc` 或 `01wb` 时，在条目数未到上限时追加一条记录：
+
+```c
+// 追加索引（在 fwrite 成功、归还 free_queue 之前）
+if (s_idx1_buf != NULL && s_idx1_count < s_idx1_capacity) {
+    avi_idx1_entry_t *e = &s_idx1_buf[s_idx1_count++];
+    memcpy(e->ckid, "00dc", 4);          // 或 "01wb"
+    e->dwFlags  = 0x10;                  // KEYFRAME（视频），0x00（音频）
+    e->dwOffset = (uint32_t)(chunk_file_pos - AVI_MOVI_OFFSET); // chunk FOURCC 的绝对偏移 - AVI_MOVI_OFFSET
+    e->dwLength = (uint32_t)chunk_data_size;
+}
+```
+
+`chunk_file_pos` = 写 FOURCC 之前的 `ftell(avi_fp)`（即该 chunk 头部在文件中的偏移）。
+
+### 14.3 `btn_record_cb()` 开始录制分支 — 分配 idx1 缓冲
+
+```c
+// 在 avi_write_header → rec_state = REC_RECORDING 之前：
+s_idx1_buf = heap_caps_malloc(IDX1_MAX_ENTRIES * sizeof(avi_idx1_entry_t), MALLOC_CAP_SPIRAM);
+if (s_idx1_buf == NULL) {
+    ESP_LOGW(TAG, "idx1 buf alloc failed, seek will be unavailable");
+}
+s_idx1_count    = 0;
+s_idx1_capacity = (s_idx1_buf != NULL) ? IDX1_MAX_ENTRIES : 0;
+```
+
+### 14.4 `avi_finalize()` — 写入 idx1 chunk 并释放缓冲
+
+在现有所有回填逻辑完成、`fclose` 之前：
+
+```c
+// 写 idx1 到文件末尾（seek 到 file_end）
+if (s_idx1_buf != NULL && s_idx1_count > 0) {
+    fseek(avi_fp, file_end, SEEK_SET);
+    uint32_t idx1_data_size = s_idx1_count * 16u;
+    write_fourcc(avi_fp, "idx1");
+    write_u32le(avi_fp, idx1_data_size);
+    fwrite(s_idx1_buf, 16, s_idx1_count, avi_fp);
+    // 更新 RIFF 总大小（idx1 写入后 file_end 增加）
+    long new_end = ftell(avi_fp);
+    fseek(avi_fp, AVI_RIFF_SIZE_OFFSET, SEEK_SET);
+    write_u32le(avi_fp, (uint32_t)(new_end - 8));
+    ESP_LOGI(TAG, "idx1 written: %"PRIu32" entries, %"PRIu32" bytes", s_idx1_count, idx1_data_size);
+}
+if (s_idx1_buf != NULL) {
+    heap_caps_free(s_idx1_buf);
+    s_idx1_buf      = NULL;
+    s_idx1_count    = 0;
+    s_idx1_capacity = 0;
+}
+// 然后 fclose(avi_fp)
+```
+
+---
+

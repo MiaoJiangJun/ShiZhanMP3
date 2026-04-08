@@ -55,9 +55,11 @@ static QueueHandle_t s_rec_ready_queue          = NULL;  // 含待编码帧索�
 static QueueHandle_t s_rec_free_queue           = NULL;  // 含空闲槽索引
 static TaskHandle_t  s_write_task_handle        = NULL;
 
-// 前向声明（两者均定义在 btn_record_cb 之后，btn_record_cb 需引用）
+// 前向声明（任务函数定义在 btn_record_cb 之后，btn_record_cb 需引用）
 static void task_audio_record(void *arg);
 static void task_record_write(void *arg);
+static void task_video_decode(void *arg);
+static void task_video_audio(void *arg);
 
 // AVI 头部固定偏移（由 avi_write_header 写入 324 字节固定头后各字段位置）
 #define AVI_RIFF_SIZE_OFFSET      4    // RIFF 块总大小字段
@@ -80,6 +82,53 @@ static void task_record_write(void *arg);
 #define AVI_AUDIO_BLOCK_ALIGN     (AVI_AUDIO_CHANNELS * AVI_AUDIO_BITS / 8)        // 4
 #define AVI_AUDIO_BYTE_RATE       (AVI_AUDIO_SAMPLE_RATE * AVI_AUDIO_BLOCK_ALIGN)  // 64000
 #define AVI_AUDIO_BUF_SIZE        (32 * 1024)  // StreamBuffer 大小（约 500ms）
+
+// idx1 索引（录制侧：task_record_write 积累，finalize 时写入文件末尾）
+typedef struct {
+    uint8_t  ckid[4];    // "00dc" 或 "01wb"
+    uint32_t dwFlags;    // 0x10=KEYFRAME（视频），0x00（音频）
+    uint32_t dwOffset;   // chunk FOURCC 相对 AVI_MOVI_OFFSET 的字节偏移
+    uint32_t dwLength;   // chunk 数据大小（不含头部 8 字节）
+} avi_idx1_entry_t;      // 16 字节/条
+
+static avi_idx1_entry_t *s_idx1_buf      = NULL;
+static uint32_t          s_idx1_count    = 0;
+static uint32_t          s_idx1_capacity = 0;
+#define IDX1_MAX_ENTRIES  10000  // 5min@15fps ≈ 4500视频+4500音频≈9000条，留余量
+
+// ============================================================
+//  视频播放器
+// ============================================================
+typedef enum { VID_IDLE, VID_PLAYING, VID_PAUSED, VID_STOPPING } vid_state_t;
+
+static volatile vid_state_t vid_state          = VID_IDLE;
+static char                 vid_filepath[64];
+static uint32_t             vid_total_frames   = 0;
+static volatile uint32_t    vid_cur_frame      = 0;
+static uint32_t             vid_usec_per_frame = 66667;
+static uint32_t             vid_audio_rate     = AVI_AUDIO_SAMPLE_RATE;
+static uint8_t              g_video_volume     = 50;
+
+// 播放侧帧偏移查找表：vid_frame_offsets[i] = 第 i 帧 chunk 在文件中的绝对偏移
+static uint32_t            *vid_frame_offsets  = NULL;
+
+static TaskHandle_t          vid_decode_task   = NULL;
+static TaskHandle_t          vid_audio_task    = NULL;
+static StreamBufferHandle_t  vid_audio_buf     = NULL;
+// 双缓冲：索引 0/1 交替，解码写 back，LVGL 读 front，彻底消除帧撕裂
+static uint8_t              *vid_rgb_buf[2]    = {NULL, NULL};
+static int                   vid_rgb_back_idx  = 0;
+
+static lv_obj_t    *vid_viewer_obj      = NULL;
+static lv_obj_t    *vid_img_obj         = NULL;
+static lv_img_dsc_t vid_img_dsc;
+static lv_obj_t    *vid_progress_slider = NULL;
+static lv_obj_t    *vid_vol_popup       = NULL;
+static lv_timer_t  *vid_vol_timer       = NULL;
+static lv_timer_t  *vid_progress_timer  = NULL;
+
+static volatile bool     vid_seek_requested    = false;
+static volatile uint32_t vid_seek_target_frame = 0;
 
 // ============================================================
 //  拍照相关
@@ -156,7 +205,7 @@ static void avi_write_header(FILE *fp, uint16_t w, uint16_t h)
     write_u32le(fp, 1000000u / AVI_TARGET_FPS);  // dwMicroSecPerFrame（固定 15fps）
     write_u32le(fp, (uint32_t)(AVI_TARGET_FPS * w * h * 3u / 8u)); // dwMaxBytesPerSec
     write_u32le(fp, 0);           // dwPaddingGranularity
-    write_u32le(fp, 0);           // dwFlags（无 idx1）
+    write_u32le(fp, 0x10);        // dwFlags = AVIF_HASINDEX（包含 idx1 索引）
     write_u32le(fp, 0);           // [48] dwTotalFrames（占位）
     write_u32le(fp, 0);           // dwInitialFrames
     write_u32le(fp, 2);           // dwStreams = 2（视频 + 音频）
@@ -314,6 +363,27 @@ static void avi_finalize(void)
             ESP_LOGW(TAG, "[FINALIZE] WARNING: AV sync off by %"PRId32"ms!", av_diff_ms);
         }
     }
+    // 写入 idx1 chunk（文件末尾）
+    if (s_idx1_buf != NULL && s_idx1_count > 0) {
+        fseek(avi_fp, 0, SEEK_END);
+        uint32_t idx1_data_size = s_idx1_count * 16u;
+        write_fourcc(avi_fp, "idx1");
+        write_u32le(avi_fp, idx1_data_size);
+        fwrite(s_idx1_buf, 16, s_idx1_count, avi_fp);
+        long final_end = ftell(avi_fp);
+        // 更新 RIFF 总大小（含 idx1）
+        fseek(avi_fp, AVI_RIFF_SIZE_OFFSET, SEEK_SET);
+        write_u32le(avi_fp, (uint32_t)(final_end - 8));
+        ESP_LOGI(TAG, "idx1 written: %"PRIu32" entries (%"PRIu32" bytes)",
+                 s_idx1_count, idx1_data_size);
+    }
+    if (s_idx1_buf != NULL) {
+        heap_caps_free(s_idx1_buf);
+        s_idx1_buf      = NULL;
+        s_idx1_count    = 0;
+        s_idx1_capacity = 0;
+    }
+
     fclose(avi_fp);
     avi_fp = NULL;
     ESP_LOGI(TAG, "AVI finalized: %"PRIu32" frames, %ld bytes", rec_frame_count, file_end);
@@ -603,6 +673,580 @@ static void task_view_photo(void *arg)
     vTaskDelete(NULL);
 }
 
+// ============================================================
+//  视频播放器实现
+// ============================================================
+
+static void vid_vol_timer_cb(lv_timer_t *t)
+{
+    if (vid_vol_popup != NULL) lv_obj_add_flag(vid_vol_popup, LV_OBJ_FLAG_HIDDEN);
+    vid_vol_timer = NULL;
+}
+
+static void vid_progress_timer_cb(lv_timer_t *t)
+{
+    if (!vid_progress_slider || vid_total_frames == 0) return;
+    if (vid_state == VID_STOPPING || vid_state == VID_IDLE) return;
+    int progress = (int)((int64_t)vid_cur_frame * 1000 / vid_total_frames);
+    if (progress > 1000) progress = 1000;
+    lv_slider_set_value(vid_progress_slider, progress, LV_ANIM_OFF);
+}
+
+static void show_vid_vol_popup(void)
+{
+    if (vid_vol_popup == NULL) return;
+    char buf[20];
+    snprintf(buf, sizeof(buf), "音量: %d", (int)g_video_volume);
+    lv_label_set_text(vid_vol_popup, buf);
+    lv_obj_clear_flag(vid_vol_popup, LV_OBJ_FLAG_HIDDEN);
+    if (vid_vol_timer != NULL) { lv_timer_del(vid_vol_timer); vid_vol_timer = NULL; }
+    vid_vol_timer = lv_timer_create(vid_vol_timer_cb, 2000, NULL);
+    lv_timer_set_repeat_count(vid_vol_timer, 1);
+}
+
+static void btn_vid_back_cb(lv_event_t *e)
+{
+    // 仅标记停止，解码任务检测到后自行清理 UI
+    vid_state = VID_STOPPING;
+}
+
+static void btn_vid_vol_minus_cb(lv_event_t *e)
+{
+    if (g_video_volume >= 10) g_video_volume -= 10;
+    else g_video_volume = 0;
+    bsp_codec_volume_set(g_video_volume, NULL);
+    show_vid_vol_popup();
+}
+
+static void btn_vid_vol_plus_cb(lv_event_t *e)
+{
+    if (g_video_volume <= 90) g_video_volume += 10;
+    else g_video_volume = 100;
+    bsp_codec_volume_set(g_video_volume, NULL);
+    show_vid_vol_popup();
+}
+
+static void vid_progress_slider_released_cb(lv_event_t *e)
+{
+    if (!vid_progress_slider || vid_total_frames == 0 || vid_frame_offsets == NULL) return;
+    int val = lv_slider_get_value(vid_progress_slider);
+    uint32_t tgt = (uint32_t)((int64_t)vid_total_frames * val / 1000);
+    if (tgt >= vid_total_frames) tgt = vid_total_frames - 1;
+    vid_seek_target_frame = tgt;
+    vid_seek_requested    = true;
+}
+
+// ---- 音频输出任务（Core 0，优先级 6） ----
+static void task_video_audio(void *arg)
+{
+    // 分配 4KB 输出缓冲（堆分配，避免占用任务栈）
+    uint8_t *chunk = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (chunk == NULL) {
+        ESP_LOGE(TAG, "[AUD] chunk alloc failed");
+        vid_audio_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGI(TAG, "[AUD] task created, pre-buffering 200ms...");
+
+    // 预缓冲：等待解码任务先填入约 200ms 的音频数据再开始输出，
+    // 避免 StreamBuffer 为空时 bsp_i2s_write 立即饥饿。
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    ESP_LOGI(TAG, "[AUD] start output, vid_state=%d vid_audio_buf=%p",
+             (int)vid_state, (void *)vid_audio_buf);
+    uint32_t dbg_loop        = 0;
+    uint32_t dbg_got_total   = 0;
+    uint32_t dbg_written_total = 0;
+    uint32_t dbg_empty_cnt   = 0;   // 缓冲为空次数（饥饿计数）
+    size_t   dbg_peak_avail  = 0;   // 历史最高水位（已填入但未读出的字节数）
+    // StreamBuffer 总容量（用于计算使用率）
+    const size_t buf_capacity = 64 * 1024;
+    while (vid_state != VID_STOPPING) {
+        if (vid_state == VID_PAUSED) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (vid_audio_buf == NULL) {
+            ESP_LOGW(TAG, "[AUD] vid_audio_buf is NULL, waiting...");
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        // 采样当前缓冲水位，记录峰值
+        size_t cur_avail = xStreamBufferBytesAvailable(vid_audio_buf);
+        if (cur_avail > dbg_peak_avail) dbg_peak_avail = cur_avail;
+
+        // 每次尽量读满 4KB；超时 20ms（短超时确保停止信号响应及时）
+        size_t got = xStreamBufferReceive(vid_audio_buf, chunk, 4096,
+                                          pdMS_TO_TICKS(20));
+        if (got > 0) {
+            size_t written = 0;
+            esp_err_t i2s_ret = bsp_i2s_write(chunk, got, &written, pdMS_TO_TICKS(500));
+            dbg_got_total     += got;
+            dbg_written_total += written;
+            // 每 100 次循环打印一次统计（约每秒一次）
+            if (++dbg_loop % 100 == 0) {
+                ESP_LOGI(TAG, "[AUD-STAT] loop=%"PRIu32
+                         " peak=%u/%u(%u%%) empty_cnt=%"PRIu32
+                         " got=%"PRIu32"B written=%"PRIu32"B i2s=%d",
+                         dbg_loop,
+                         (unsigned)dbg_peak_avail, (unsigned)buf_capacity,
+                         (unsigned)(dbg_peak_avail * 100 / buf_capacity),
+                         dbg_empty_cnt,
+                         dbg_got_total, dbg_written_total, (int)i2s_ret);
+                // 每次报告后重置峰值，观察各时段峰值
+                dbg_peak_avail = 0;
+            }
+        } else {
+            dbg_empty_cnt++;
+            // StreamBuffer 为空：写一块静音，防止 I2S DMA 欠载产生爆音
+            // 256 B = 32 采样帧 × 4B(2ch×16bit) ≈ 8ms @8000Hz
+            memset(chunk, 0, 256);
+            size_t _w = 0;
+            bsp_i2s_write(chunk, 256, &_w, pdMS_TO_TICKS(50));
+            // 每 50 次空转打印一次（避免刷屏）
+            if (dbg_empty_cnt % 50 == 1) {
+                ESP_LOGW(TAG, "[AUD-STAT] hungry! empty_cnt=%"PRIu32" cur_avail=%u",
+                         dbg_empty_cnt, (unsigned)cur_avail);
+            }
+        }
+    }
+    ESP_LOGI(TAG, "[AUD-STAT] done: peak=%u/%u(%u%%) empty_cnt=%"PRIu32
+             " total_got=%"PRIu32"B total_written=%"PRIu32"B",
+             (unsigned)dbg_peak_avail, (unsigned)buf_capacity,
+             (unsigned)(dbg_peak_avail * 100 / buf_capacity),
+             dbg_empty_cnt, dbg_got_total, dbg_written_total);
+    heap_caps_free(chunk);
+    vid_audio_task = NULL;
+    vTaskDelete(NULL);
+}
+
+// ---- MJPEG 解码 + AVI 播放主任务（Core 1，优先级 5） ----
+static void task_video_decode(void *arg)
+{
+    ESP_LOGI(TAG, "Video decode task started: %s", vid_filepath);
+
+    FILE *fp = fopen(vid_filepath, "rb");
+    if (fp == NULL) {
+        ESP_LOGE(TAG, "Cannot open: %s", vid_filepath);
+        goto cleanup_exit;
+    }
+
+    // 读取 AVI 头部
+    {
+        uint32_t usec = 0, total_f = 0, audio_r = 0;
+        fseek(fp, AVI_AVIH_OFFSET,            SEEK_SET); fread(&usec,    4, 1, fp);
+        fseek(fp, AVI_AVIH_OFFSET + 16,       SEEK_SET); fread(&total_f, 4, 1, fp);
+        fseek(fp, AVI_AUDIO_STRH_OFFSET + 24, SEEK_SET); fread(&audio_r, 4, 1, fp);
+        vid_usec_per_frame = (usec    > 0) ? usec    : 66667;
+        vid_total_frames   = total_f;
+        vid_audio_rate     = (audio_r > 0) ? audio_r : AVI_AUDIO_SAMPLE_RATE;
+        ESP_LOGI(TAG, "AVI: total_frames=%"PRIu32" usec/f=%"PRIu32" audio_rate=%"PRIu32,
+                 vid_total_frames, vid_usec_per_frame, vid_audio_rate);
+    }
+    if (vid_total_frames == 0) {
+        ESP_LOGE(TAG, "Invalid AVI: total_frames=0");
+        fclose(fp); fp = NULL;
+        goto cleanup_exit;
+    }
+
+    // 读取 idx1 建立帧偏移查找表
+    {
+        uint32_t movi_size = 0;
+        fseek(fp, AVI_MOVI_OFFSET + 4, SEEK_SET);
+        fread(&movi_size, 4, 1, fp);
+        long idx1_pos = (long)AVI_MOVI_OFFSET + 8 + (long)movi_size;
+        fseek(fp, idx1_pos, SEEK_SET);
+        char     idx1_ck[4] = {0};
+        uint32_t idx1_size  = 0;
+        bool has_idx1 = (fread(idx1_ck, 1, 4, fp) == 4 &&
+                         memcmp(idx1_ck, "idx1", 4) == 0 &&
+                         fread(&idx1_size, 4, 1, fp) == 1 &&
+                         idx1_size >= 16);
+        if (has_idx1) {
+            vid_frame_offsets = heap_caps_malloc(vid_total_frames * sizeof(uint32_t),
+                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (vid_frame_offsets) {
+                uint32_t entry_count = idx1_size / 16;
+                uint32_t vi = 0;
+                for (uint32_t i = 0; i < entry_count && vi < vid_total_frames; i++) {
+                    avi_idx1_entry_t ent;
+                    if (fread(&ent, 16, 1, fp) != 1) break;
+                    if (memcmp(ent.ckid, "00dc", 4) == 0) {
+                        // dwOffset 相对 AVI_MOVI_OFFSET，转换为文件绝对偏移
+                        vid_frame_offsets[vi++] = (uint32_t)(AVI_MOVI_OFFSET + 8) + ent.dwOffset;
+                    }
+                }
+                ESP_LOGI(TAG, "idx1 loaded: %"PRIu32" video frames indexed", vi);
+            }
+        } else {
+            ESP_LOGW(TAG, "No idx1 found, seek disabled (sequential playback only)");
+        }
+    }
+
+    // 配置音频输出（播放视频时切换为 AVI 录制的音频格式）
+    esp_err_t fs_ret = bsp_codec_set_fs((uint32_t)vid_audio_rate, AVI_AUDIO_BITS, I2S_SLOT_MODE_STEREO);
+    esp_err_t mute_ret = bsp_codec_mute_set(false);
+    esp_err_t vol_ret = bsp_codec_volume_set(g_video_volume, NULL);
+    pa_en(1);  // 使能功率放大器，喇叭出声
+    ESP_LOGI(TAG, "[AUD-INIT] rate=%"PRIu32" bits=%d ch=stereo vol=%d "
+             "codec_set_fs=%d mute_set=%d vol_set=%d pa_en=1",
+             (uint32_t)vid_audio_rate, AVI_AUDIO_BITS, (int)g_video_volume,
+             (int)fs_ret, (int)mute_ret, (int)vol_ret);
+
+    // 创建音频 StreamBuffer（64KB ≈ 2 秒缓冲，分配在 PSRAM 避免内部 SRAM 碎片导致申请失败）
+    vid_audio_buf = xStreamBufferCreateWithCaps(64 * 1024, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_LOGI(TAG, "[AUD-INIT] StreamBuffer=%p", (void *)vid_audio_buf);
+    if (vid_audio_buf == NULL) {
+        ESP_LOGE(TAG, "[AUD-INIT] StreamBuffer alloc failed! free PSRAM=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        goto cleanup_exit;
+    }
+    vid_audio_task = NULL;
+    xTaskCreatePinnedToCore(task_video_audio, "task_vid_audio",
+                            4 * 1024, NULL, 6, &vid_audio_task, 0);
+
+    // 定位到 movi 数据区第一个 chunk（偏移 324 = AVI_MOVI_OFFSET + 12）
+    fseek(fp, 324, SEEK_SET);
+    vid_cur_frame = 0;
+    vid_state     = VID_PLAYING;
+
+    // ======== 主解码循环 ========
+    int back_idx = vid_rgb_back_idx;  // 当前解码写入缓冲索引（双缓冲）
+    while (vid_state != VID_STOPPING) {
+        // 暂停
+        if (vid_state == VID_PAUSED) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        // Seek（idx1 O(1) 查表）
+        if (vid_seek_requested) {
+            if (vid_frame_offsets != NULL) {
+                uint32_t tgt = vid_seek_target_frame;
+                if (tgt >= vid_total_frames) tgt = vid_total_frames - 1;
+                fseek(fp, (long)vid_frame_offsets[tgt], SEEK_SET);
+                // 清空音频缓冲防止残留杂音
+                if (vid_audio_buf != NULL) {
+                    vStreamBufferDelete(vid_audio_buf);
+                    vid_audio_buf = xStreamBufferCreateWithCaps(64 * 1024, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                }
+                vid_cur_frame = tgt;
+                ESP_LOGI(TAG, "Seek to frame=%"PRIu32" fpos=%"PRIu32,
+                         tgt, vid_frame_offsets[tgt]);
+            }
+            vid_seek_requested = false;
+        }
+
+        // 读取 chunk 头部（8 字节：FOURCC + size）
+        char     ckid[4];
+        uint32_t ck_size = 0;
+        if (fread(ckid, 1, 4, fp) != 4) break;  // EOF 或读取失败
+        if (fread(&ck_size, 4, 1, fp) != 1) break;
+
+        if (memcmp(ckid, "00dc", 4) == 0) {
+            // ---- 视频帧：MJPEG 解码 ----
+            if (ck_size == 0 || ck_size > 200 * 1024u) {
+                fseek(fp, (long)(ck_size + (ck_size & 1u)), SEEK_CUR);
+                vid_cur_frame++;
+                continue;
+            }
+            uint8_t *jpg_buf = heap_caps_malloc(ck_size,
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (jpg_buf == NULL) {
+                fseek(fp, (long)(ck_size + (ck_size & 1u)), SEEK_CUR);
+                vid_cur_frame++;
+                continue;
+            }
+            if (fread(jpg_buf, 1, ck_size, fp) == ck_size) {
+                if (ck_size & 1u) fseek(fp, 1, SEEK_CUR);
+                esp_jpeg_image_cfg_t jpeg_cfg = {
+                    .indata      = jpg_buf,
+                    .indata_size = ck_size,
+                    .outbuf      = vid_rgb_buf[back_idx],  // 解码到 back 缓冲
+                    .outbuf_size = 320 * 240 * 2,
+                    .out_format  = JPEG_IMAGE_FORMAT_RGB565,
+                    .out_scale   = JPEG_IMAGE_SCALE_0,
+                    .flags       = { .swap_color_bytes = 1 },
+                };
+                esp_jpeg_image_output_t out_info = {0};
+                if (esp_jpeg_decode(&jpeg_cfg, &out_info) == ESP_OK) {
+                    // 持锁期间 LVGL 不渲染，安全地将 dsc 指针切换到刚解码完的 back 缓冲
+                    lvgl_port_lock(0);
+                    if (vid_img_obj != NULL) {
+                        vid_img_dsc.data = vid_rgb_buf[back_idx];
+                        lv_img_set_src(vid_img_obj, &vid_img_dsc);
+                    }
+                    lvgl_port_unlock();
+                    // 解锁后 LVGL 从 back 缓冲渲染；下一帧解码进另一个缓冲，互不干扰
+                    back_idx = 1 - back_idx;
+                }
+            } else {
+                if (ck_size & 1u) fseek(fp, 1, SEEK_CUR);
+            }
+            heap_caps_free(jpg_buf);
+            vid_cur_frame++;
+
+            // 帧率控制：先算出本帧截止时刻，再在等待期间贪婪读取后续音频块。
+            // 原来直接 vTaskDelay(167ms)，睡眠期间没有读文件，导致音频任务持续饥饿。
+            uint32_t delay_ms = vid_usec_per_frame / 1000;
+            if (delay_ms < 5)   delay_ms = 5;
+            if (delay_ms > 200) delay_ms = 200;
+            TickType_t frame_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(delay_ms);
+
+            // 贪婪读取：把紧跟在本视频帧后面的所有 01wb 音频块全部送入 StreamBuffer，
+            // 然后等剩余帧时间，保证音频数据连续供给。
+            while (vid_state == VID_PLAYING) {
+                char     nxt_id[4];
+                uint32_t nxt_sz = 0;
+                if (fread(nxt_id, 1, 4, fp) != 4) { vid_state = VID_STOPPING; break; }
+                if (fread(&nxt_sz, 4, 1, fp) != 1) { vid_state = VID_STOPPING; break; }
+                if (memcmp(nxt_id, "01wb", 4) == 0) {
+                    uint32_t rem = nxt_sz;
+                    uint8_t  abuf[512];
+                    while (rem > 0 && vid_state == VID_PLAYING) {
+                        uint32_t to_rd = (rem > sizeof(abuf)) ? (uint32_t)sizeof(abuf) : rem;
+                        size_t rd = fread(abuf, 1, to_rd, fp);
+                        if (rd == 0) { rem = 0; break; }
+                        if (vid_audio_buf) {
+                            xStreamBufferSend(vid_audio_buf, abuf, rd, pdMS_TO_TICKS(50));
+                        }
+                        rem -= (uint32_t)rd;
+                    }
+                    if (nxt_sz & 1u) fseek(fp, 1, SEEK_CUR);
+                } else {
+                    // 遇到非音频 chunk（下一帧视频等），退回文件指针由主循环处理
+                    fseek(fp, -8, SEEK_CUR);
+                    break;
+                }
+            }
+            // 等待剩余帧间隔
+            TickType_t now = xTaskGetTickCount();
+            if (now < frame_deadline) {
+                vTaskDelay(frame_deadline - now);
+            }
+
+        } else if (memcmp(ckid, "01wb", 4) == 0) {
+            // ---- 音频块：送入 StreamBuffer ----
+            uint32_t remaining = ck_size;
+            uint8_t  tmp[512];
+            uint32_t sent_this_chunk = 0;
+            while (remaining > 0 && vid_state == VID_PLAYING) {
+                uint32_t to_rd = (remaining > sizeof(tmp))
+                                 ? (uint32_t)sizeof(tmp) : remaining;
+                size_t rd = fread(tmp, 1, to_rd, fp);
+                if (rd == 0) break;
+                if (vid_audio_buf != NULL) {
+                    size_t s = xStreamBufferSend(vid_audio_buf, tmp, rd, pdMS_TO_TICKS(50));
+                    sent_this_chunk += s;
+                    if (s < rd) {
+                        ESP_LOGW(TAG, "[AUD-SEND] StreamBuffer full! tried=%u sent=%u avail=%u",
+                                 (unsigned)rd, (unsigned)s,
+                                 (unsigned)xStreamBufferSpacesAvailable(vid_audio_buf));
+                    }
+                }
+                remaining -= (uint32_t)rd;
+            }
+            if (remaining > 0) fseek(fp, (long)remaining, SEEK_CUR);
+            if (ck_size & 1u) fseek(fp, 1, SEEK_CUR);
+
+        } else if (memcmp(ckid, "idx1", 4) == 0) {
+            // movi 数据已全部播完
+            break;
+        } else {
+            // 未知 chunk，跳过
+            fseek(fp, (long)(ck_size + (ck_size & 1u)), SEEK_CUR);
+        }
+    }
+
+    if (fp != NULL) { fclose(fp); fp = NULL; }
+
+cleanup_exit:
+    // 确保音频停止
+    vid_state = VID_STOPPING;
+    if (vid_audio_buf != NULL) {
+        // 等待音频任务退出（最多 500ms）
+        for (int _w = 0; _w < 50 && vid_audio_task != NULL; _w++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        vStreamBufferDelete(vid_audio_buf);
+        vid_audio_buf = NULL;
+    }
+    bsp_codec_mute_set(true);
+    pa_en(0);  // 关闭功率放大器
+
+    // 释放帧偏移查找表
+    if (vid_frame_offsets != NULL) {
+        heap_caps_free(vid_frame_offsets);
+        vid_frame_offsets = NULL;
+    }
+
+    // LVGL 清理：删除播放器 UI
+    lvgl_port_lock(0);
+    if (vid_progress_timer != NULL) { lv_timer_del(vid_progress_timer); vid_progress_timer = NULL; }
+    if (vid_vol_timer != NULL)      { lv_timer_del(vid_vol_timer);      vid_vol_timer = NULL; }
+    if (vid_viewer_obj != NULL)     { lv_obj_del(vid_viewer_obj);       vid_viewer_obj = NULL; }
+    vid_img_obj         = NULL;
+    vid_progress_slider = NULL;
+    vid_vol_popup       = NULL;
+    lvgl_port_unlock();
+
+    vid_state        = VID_IDLE;
+    vid_cur_frame    = 0;
+    vid_total_frames = 0;
+    view_task_running = false;
+    ESP_LOGI(TAG, "Video decode task exiting");
+    vid_decode_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void open_video_player(void)
+{
+    if (view_task_running) return;
+
+    // 分配 RGB565 双解码缓冲（PSRAM，各约 150KB，交替使用防帧撕裂）
+    for (int _i = 0; _i < 2; _i++) {
+        if (vid_rgb_buf[_i] == NULL) {
+            vid_rgb_buf[_i] = heap_caps_malloc(320 * 240 * 2, MALLOC_CAP_SPIRAM);
+        }
+    }
+    if (vid_rgb_buf[0] == NULL || vid_rgb_buf[1] == NULL) {
+        ESP_LOGE(TAG, "vid_rgb_buf alloc failed");
+        return;
+    }
+    vid_rgb_back_idx = 0;
+
+    // 初始化图像描述符（全屏 320×240）
+    vid_img_dsc.header.cf          = LV_IMG_CF_TRUE_COLOR;
+    vid_img_dsc.header.always_zero = 0;
+    vid_img_dsc.header.reserved    = 0;
+    vid_img_dsc.header.w           = 320;
+    vid_img_dsc.header.h           = 240;
+    vid_img_dsc.data_size          = 320 * 240 * 2;
+    vid_img_dsc.data               = vid_rgb_buf[0];
+
+    // 全屏播放器容器
+    vid_viewer_obj = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(vid_viewer_obj, 320, 240);
+    lv_obj_set_pos(vid_viewer_obj, 0, 0);
+    lv_obj_set_style_bg_color(vid_viewer_obj, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(vid_viewer_obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(vid_viewer_obj, 0, 0);
+    lv_obj_set_style_pad_all(vid_viewer_obj, 0, 0);
+    lv_obj_set_style_radius(vid_viewer_obj, 0, 0);
+    lv_obj_clear_flag(vid_viewer_obj, LV_OBJ_FLAG_SCROLLABLE);
+
+    // 视频帧显示区（全屏，置于最底层）
+    vid_img_obj = lv_img_create(vid_viewer_obj);
+    lv_obj_set_pos(vid_img_obj, 0, 0);
+    lv_obj_set_size(vid_img_obj, 320, 240);
+
+    // 底部半透明控制栏（叠加在视频底部，高 40px）
+    lv_obj_t *ctrl_bar = lv_obj_create(vid_viewer_obj);
+    lv_obj_set_size(ctrl_bar, 320, 40);
+    lv_obj_align(ctrl_bar, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_set_style_bg_color(ctrl_bar, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(ctrl_bar, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(ctrl_bar, 0, 0);
+    lv_obj_set_style_pad_all(ctrl_bar, 4, 0);
+    lv_obj_set_style_radius(ctrl_bar, 0, 0);
+    lv_obj_clear_flag(ctrl_bar, LV_OBJ_FLAG_SCROLLABLE);
+
+    // 退出按钮（左侧）
+    lv_obj_t *btn_back = lv_btn_create(ctrl_bar);
+    lv_obj_set_size(btn_back, 44, 32);
+    lv_obj_align(btn_back, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_set_style_bg_opa(btn_back, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(btn_back, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(btn_back, 0, 0);
+    lv_obj_set_style_pad_all(btn_back, 0, 0);
+    lv_obj_add_event_cb(btn_back, btn_vid_back_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl_back = lv_label_create(btn_back);
+    lv_label_set_text(lbl_back, LV_SYMBOL_LEFT);
+    lv_obj_set_style_text_font(lbl_back, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(lbl_back, lv_color_hex(0xffffff), 0);
+    lv_obj_align(lbl_back, LV_ALIGN_CENTER, 0, 0);
+
+    // 进度条（中间区域，宽 188px）
+    vid_progress_slider = lv_slider_create(ctrl_bar);
+    lv_obj_set_size(vid_progress_slider, 188, 14);
+    lv_obj_align(vid_progress_slider, LV_ALIGN_LEFT_MID, 48, 0);
+    lv_slider_set_range(vid_progress_slider, 0, 1000);
+    lv_slider_set_value(vid_progress_slider, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(vid_progress_slider, lv_color_hex(0x555555), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(vid_progress_slider, lv_color_hex(0xff8c00), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(vid_progress_slider, lv_color_hex(0xffffff), LV_PART_KNOB);
+    lv_obj_add_event_cb(vid_progress_slider, vid_progress_slider_released_cb,
+                        LV_EVENT_RELEASED, NULL);
+
+    // 音量减按钮 [-]
+    lv_obj_t *btn_vol_m = lv_btn_create(ctrl_bar);
+    lv_obj_set_size(btn_vol_m, 34, 32);
+    lv_obj_align(btn_vol_m, LV_ALIGN_RIGHT_MID, -34, 0);
+    lv_obj_set_style_bg_color(btn_vol_m, lv_color_hex(0x444444), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(btn_vol_m, LV_OPA_80, LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(btn_vol_m, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(btn_vol_m, 0, 0);
+    lv_obj_set_style_pad_all(btn_vol_m, 0, 0);
+    lv_obj_add_event_cb(btn_vol_m, btn_vid_vol_minus_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl_vol_m = lv_label_create(btn_vol_m);
+    lv_label_set_text(lbl_vol_m, "-");
+    lv_obj_set_style_text_font(lbl_vol_m, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(lbl_vol_m, lv_color_hex(0xffffff), 0);
+    lv_obj_align(lbl_vol_m, LV_ALIGN_CENTER, 0, 0);
+
+    // 音量加按钮 [+]
+    lv_obj_t *btn_vol_p = lv_btn_create(ctrl_bar);
+    lv_obj_set_size(btn_vol_p, 34, 32);
+    lv_obj_align(btn_vol_p, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(btn_vol_p, lv_color_hex(0x444444), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(btn_vol_p, LV_OPA_80, LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(btn_vol_p, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(btn_vol_p, 0, 0);
+    lv_obj_set_style_pad_all(btn_vol_p, 0, 0);
+    lv_obj_add_event_cb(btn_vol_p, btn_vid_vol_plus_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl_vol_p = lv_label_create(btn_vol_p);
+    lv_label_set_text(lbl_vol_p, "+");
+    lv_obj_set_style_text_font(lbl_vol_p, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(lbl_vol_p, lv_color_hex(0xffffff), 0);
+    lv_obj_align(lbl_vol_p, LV_ALIGN_CENTER, 0, 0);
+
+    // 音量弹出标签（初始隐藏，点击音量键后显示 2 秒）
+    vid_vol_popup = lv_label_create(vid_viewer_obj);
+    lv_label_set_text(vid_vol_popup, "音量: 50");
+    lv_obj_set_style_text_color(vid_vol_popup, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_text_font(vid_vol_popup, &font_alipuhui20, 0);
+    lv_obj_set_style_bg_color(vid_vol_popup, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(vid_vol_popup, LV_OPA_70, 0);
+    lv_obj_set_style_pad_all(vid_vol_popup, 6, 0);
+    lv_obj_set_style_radius(vid_vol_popup, 6, 0);
+    lv_obj_align(vid_vol_popup, LV_ALIGN_BOTTOM_MID, 0, -44);
+    lv_obj_add_flag(vid_vol_popup, LV_OBJ_FLAG_HIDDEN);
+
+    // 进度定时器（每 200ms 更新一次进度条）
+    vid_progress_timer = lv_timer_create(vid_progress_timer_cb, 200, NULL);
+
+    // 初始化状态并启动解码任务
+    vid_state          = VID_IDLE;
+    vid_cur_frame      = 0;
+    vid_total_frames   = 0;
+    vid_seek_requested = false;
+    view_task_running  = true;
+    xTaskCreatePinnedToCore(task_video_decode, "task_vid_dec",
+                            14 * 1024, NULL, 5, &vid_decode_task, 1);
+}
+
+static void album_video_btn_cb(lv_event_t *e)
+{
+    if (view_task_running) return;
+    const char *file_name = lv_list_get_btn_text(lv_obj_get_parent(e->target), e->target);
+    snprintf(vid_filepath, sizeof(vid_filepath), "/sdcard/picture/%s", file_name);
+    open_video_player();
+}
+
 static void album_file_btn_cb(lv_event_t *e)
 {
     if (view_task_running) return;
@@ -643,11 +1287,16 @@ static void build_album_list(lv_obj_t *list)
                 if (ent->d_type != DT_REG) continue;
                 const char *ext = strrchr(ent->d_name, '.');
                 if (ext == NULL) continue;
-                if (strcmp(ext, ".jpg") != 0 && strcmp(ext, ".jpeg") != 0 &&
-                    strcmp(ext, ".JPG") != 0 && strcmp(ext, ".JPEG") != 0) continue;
-                lv_obj_t *btn = lv_list_add_btn(list, LV_SYMBOL_IMAGE, ent->d_name);
-                lv_obj_add_event_cb(btn, album_file_btn_cb, LV_EVENT_CLICKED, NULL);
-                has_items = true;
+                if (strcmp(ext, ".jpg") == 0 || strcmp(ext, ".jpeg") == 0 ||
+                    strcmp(ext, ".JPG") == 0 || strcmp(ext, ".JPEG") == 0) {
+                    lv_obj_t *btn = lv_list_add_btn(list, LV_SYMBOL_IMAGE, ent->d_name);
+                    lv_obj_add_event_cb(btn, album_file_btn_cb, LV_EVENT_CLICKED, NULL);
+                    has_items = true;
+                } else if (strcmp(ext, ".avi") == 0 || strcmp(ext, ".AVI") == 0) {
+                    lv_obj_t *btn = lv_list_add_btn(list, LV_SYMBOL_VIDEO, ent->d_name);
+                    lv_obj_add_event_cb(btn, album_video_btn_cb, LV_EVENT_CLICKED, NULL);
+                    has_items = true;
+                }
             }
             closedir(dir);
         }
@@ -655,7 +1304,7 @@ static void build_album_list(lv_obj_t *list)
 
     if (!has_items) {
         lv_obj_t *empty_label = lv_label_create(list);
-        lv_label_set_text(empty_label, "暂无照片");
+        lv_label_set_text(empty_label, "暂无照片或视频");
         lv_obj_set_style_text_font(empty_label, &font_alipuhui20, 0);
         lv_obj_set_style_text_color(empty_label, lv_color_hex(0x888888), 0);
         lv_obj_align(empty_label, LV_ALIGN_CENTER, 0, 0);
@@ -786,6 +1435,15 @@ static void btn_record_cb(lv_event_t *e)
             video_counter--;
             return;
         }
+
+        // 分配 idx1 缓冲（PSRAM，约 160KB，仅录制期间占用）
+        s_idx1_buf = heap_caps_malloc(IDX1_MAX_ENTRIES * sizeof(avi_idx1_entry_t),
+                                      MALLOC_CAP_SPIRAM);
+        if (s_idx1_buf == NULL) {
+            ESP_LOGW(TAG, "idx1 buf alloc failed, video seek will be disabled");
+        }
+        s_idx1_count    = 0;
+        s_idx1_capacity = (s_idx1_buf != NULL) ? IDX1_MAX_ENTRIES : 0;
 
         avi_write_header(fp, 320, 240);
         fflush(fp);  // 确保头部落盘
@@ -929,12 +1587,23 @@ static void task_record_write(void *arg)
             uint8_t *jpg_buf = NULL;
             size_t   jpg_len = 0;
             if (frame2jpg(&rec_fb, 60, &jpg_buf, &jpg_len)) {
+                // 记录视频 chunk 起始文件偏移（用于 idx1）
+                long vc_pos = ftell(avi_fp);
                 write_fourcc(avi_fp, "00dc");
                 write_u32le(avi_fp, (uint32_t)jpg_len);
                 fwrite(jpg_buf, 1, jpg_len, avi_fp);
                 if (jpg_len & 1u) fputc(0, avi_fp);
                 free(jpg_buf);
                 rec_frame_count++;
+
+                // 追加视频 idx1 条目（KEYFRAME）
+                if (s_idx1_buf != NULL && s_idx1_count < s_idx1_capacity) {
+                    avi_idx1_entry_t *e = &s_idx1_buf[s_idx1_count++];
+                    memcpy(e->ckid, "00dc", 4);
+                    e->dwFlags  = 0x10u;  // AVIIF_KEYFRAME
+                    e->dwOffset = (uint32_t)((unsigned long)vc_pos - (AVI_MOVI_OFFSET + 8));
+                    e->dwLength = (uint32_t)jpg_len;
+                }
 
                 // 排空所有积累的音频
                 if (audio_stream_buf != NULL) {
@@ -947,11 +1616,21 @@ static void task_record_write(void *arg)
                                                           s_audio_drain_buf, to_get, 0);
                         got = (got / AVI_AUDIO_BLOCK_ALIGN) * AVI_AUDIO_BLOCK_ALIGN;
                         if (got == 0) break;
+                        // 记录音频 chunk 起始文件偏移
+                        long ac_pos = ftell(avi_fp);
                         write_fourcc(avi_fp, "01wb");
                         write_u32le(avi_fp, (uint32_t)got);
                         fwrite(s_audio_drain_buf, 1, got, avi_fp);
                         if (got & 1u) fputc(0, avi_fp);
                         rec_audio_samples += got / AVI_AUDIO_BLOCK_ALIGN;
+                        // 追加音频 idx1 条目
+                        if (s_idx1_buf != NULL && s_idx1_count < s_idx1_capacity) {
+                            avi_idx1_entry_t *e = &s_idx1_buf[s_idx1_count++];
+                            memcpy(e->ckid, "01wb", 4);
+                            e->dwFlags  = 0x00u;
+                            e->dwOffset = (uint32_t)((unsigned long)ac_pos - (AVI_MOVI_OFFSET + 8));
+                            e->dwLength = (uint32_t)got;
+                        }
                         avail = xStreamBufferBytesAvailable(audio_stream_buf);
                     }
                 }
@@ -1104,7 +1783,12 @@ static void task_process_camera(void *arg)
     }
     rec_state = REC_IDLE;
 
-    // 等待查看任务结束
+    // 若视频正在播放，先发停止信号（解码任务自行清理并置 view_task_running=false）
+    if (vid_state == VID_PLAYING || vid_state == VID_PAUSED) {
+        vid_state = VID_STOPPING;
+    }
+
+    // 等待查看任务结束（包含照片查看和视频播放）
     while (view_task_running) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -1114,14 +1798,22 @@ static void task_process_camera(void *arg)
     for (int _i = 0; _i < REC_BUF_COUNT; _i++) {
         if (s_rec_bufs[_i] != NULL) { heap_caps_free(s_rec_bufs[_i]); s_rec_bufs[_i] = NULL; }
     }
+    // 释放视频播放器缓冲（防御性清理：解码任务正常退出时已释放）
+    for (int _vi = 0; _vi < 2; _vi++) {
+        if (vid_rgb_buf[_vi] != NULL) { heap_caps_free(vid_rgb_buf[_vi]); vid_rgb_buf[_vi] = NULL; }
+    }
+    if (vid_frame_offsets != NULL) { heap_caps_free(vid_frame_offsets); vid_frame_offsets = NULL; }
 
     lvgl_port_lock(0);
     // 清理 timers
     if (cam_status_timer != NULL) { lv_timer_del(cam_status_timer); cam_status_timer = NULL; }
     if (rec_timer != NULL)        { lv_timer_del(rec_timer);        rec_timer = NULL; }
+    if (vid_progress_timer != NULL) { lv_timer_del(vid_progress_timer); vid_progress_timer = NULL; }
+    if (vid_vol_timer != NULL)      { lv_timer_del(vid_vol_timer);      vid_vol_timer = NULL; }
     // 释放解码缓冲区
     if (viewer_rgb_buf != NULL)   { heap_caps_free(viewer_rgb_buf); viewer_rgb_buf = NULL; }
     // 删除覆盖层
+    if (vid_viewer_obj != NULL)   { lv_obj_del(vid_viewer_obj); vid_viewer_obj = NULL; }
     if (viewer_obj != NULL)       { lv_obj_del(viewer_obj); viewer_obj = NULL; }
     if (album_obj != NULL)        { lv_obj_del(album_obj);  album_obj = NULL; }
     lv_obj_del(icon_in_obj);
