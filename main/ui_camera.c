@@ -3,6 +3,7 @@
 #include "img_converters.h"
 #include "jpeg_decoder.h"
 #include "freertos/stream_buffer.h"
+#include "freertos/semphr.h"
 #include <sys/stat.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -41,8 +42,22 @@ static uint8_t  s_audio_drain_buf[6 * 1024]; // 排空缓冲区
 static uint32_t dbg_audio_send_ok   = 0;  // StreamBuffer 发送成功次数
 static uint32_t dbg_audio_send_fail = 0;  // StreamBuffer 溢出丢弃次数
 
-// 前向声明（task_audio_record 定义在 btn_record_cb 之后，btn_record_cb 需引用）
+// 预览专用缓冲（防撕裂：LVGL 异步 flush 时 Camera DMA 不再复用该内存）
+static uint8_t *s_preview_buf = NULL;
+
+// 写入任务三缓冲（防果冻 + 吸收 SD 写入毛刺）
+// 空闲队列初始含全部索引；预览任务每次取一个空闲槽复制帧后放入就绪队列；
+// 写入任务从就绪队列取帧编码完成后归还空闲队列。
+// 三缓冲最多可积压 3 帧，吸收 SD 写入时延尖峰（FAT 分配/GC），大幅降低丢帧率。
+#define REC_BUF_COUNT  3
+static uint8_t      *s_rec_bufs[REC_BUF_COUNT] = {NULL};
+static QueueHandle_t s_rec_ready_queue          = NULL;  // 含待编码帧索引（0/1/2 或哨兵 0xFF）
+static QueueHandle_t s_rec_free_queue           = NULL;  // 含空闲槽索引
+static TaskHandle_t  s_write_task_handle        = NULL;
+
+// 前向声明（两者均定义在 btn_record_cb 之后，btn_record_cb 需引用）
 static void task_audio_record(void *arg);
+static void task_record_write(void *arg);
 
 // AVI 头部固定偏移（由 avi_write_header 写入 324 字节固定头后各字段位置）
 #define AVI_RIFF_SIZE_OFFSET      4    // RIFF 块总大小字段
@@ -792,6 +807,17 @@ static void btn_record_cb(lv_event_t *e)
         xTaskCreatePinnedToCore(task_audio_record, "task_audio_rec",
                                 4 * 1024, NULL, 6, &audio_task_handle, 0);
 
+        // 创建三缓冲队列并启动写入任务（Core 0，优先级 3）
+        // 空闲队列初始放入所有槽索引（0/1/2），写入任务编码完毕后归还
+        s_rec_ready_queue = xQueueCreate(REC_BUF_COUNT + 1, sizeof(uint8_t));
+        s_rec_free_queue  = xQueueCreate(REC_BUF_COUNT,     sizeof(uint8_t));
+        for (uint8_t i = 0; i < REC_BUF_COUNT; i++) {
+            xQueueSend(s_rec_free_queue, &i, 0);
+        }
+        s_write_task_handle = NULL;
+        xTaskCreatePinnedToCore(task_record_write, "task_rec_write",
+                                12 * 1024, NULL, 4, &s_write_task_handle, 1);
+
         // 更新按钮：变红 + 停止符号
         if (btn_record_obj != NULL) {
             lv_obj_set_style_bg_color(btn_record_obj, lv_color_hex(0xff4444), LV_PART_MAIN);
@@ -875,12 +901,82 @@ static void task_audio_record(void *arg)
 }
 
 // ============================================================
+//  写入任务（Core 0，优先级 3）：专责 JPEG 编码 + SD 写入 + 音频排空
+//  采用三缓冲队列方案：从 s_rec_ready_queue 获取帧索引，编码后归还 s_rec_free_queue
+//  哨兵值 0xFF 表示停止信号（保证队列中所有真实帧先于哨兵处理完毕再退出）
+// ============================================================
+static void task_record_write(void *arg)
+{
+    ESP_LOGI(TAG, "Write task started on core %d", xPortGetCoreID());
+
+    camera_fb_t rec_fb;
+    memset(&rec_fb, 0, sizeof(rec_fb));
+    rec_fb.width  = 320;
+    rec_fb.height = 240;
+    rec_fb.len    = 320u * 240u * 2u;
+    rec_fb.format = PIXFORMAT_RGB565;
+
+    while (true) {
+        uint8_t buf_idx = 0xFF;
+        xQueueReceive(s_rec_ready_queue, &buf_idx, portMAX_DELAY);
+
+        // 0xFF 为哨兵：所有真实帧已处理完毕，退出
+        if (buf_idx >= REC_BUF_COUNT) break;
+
+        rec_fb.buf = s_rec_bufs[buf_idx];
+
+        if (avi_fp != NULL && rec_fb.buf != NULL) {
+            uint8_t *jpg_buf = NULL;
+            size_t   jpg_len = 0;
+            if (frame2jpg(&rec_fb, 60, &jpg_buf, &jpg_len)) {
+                write_fourcc(avi_fp, "00dc");
+                write_u32le(avi_fp, (uint32_t)jpg_len);
+                fwrite(jpg_buf, 1, jpg_len, avi_fp);
+                if (jpg_len & 1u) fputc(0, avi_fp);
+                free(jpg_buf);
+                rec_frame_count++;
+
+                // 排空所有积累的音频
+                if (audio_stream_buf != NULL) {
+                    size_t avail = xStreamBufferBytesAvailable(audio_stream_buf);
+                    while (avail >= (size_t)AVI_AUDIO_BLOCK_ALIGN) {
+                        size_t to_get = (avail > sizeof(s_audio_drain_buf))
+                                        ? sizeof(s_audio_drain_buf) : avail;
+                        to_get = (to_get / AVI_AUDIO_BLOCK_ALIGN) * AVI_AUDIO_BLOCK_ALIGN;
+                        size_t got = xStreamBufferReceive(audio_stream_buf,
+                                                          s_audio_drain_buf, to_get, 0);
+                        got = (got / AVI_AUDIO_BLOCK_ALIGN) * AVI_AUDIO_BLOCK_ALIGN;
+                        if (got == 0) break;
+                        write_fourcc(avi_fp, "01wb");
+                        write_u32le(avi_fp, (uint32_t)got);
+                        fwrite(s_audio_drain_buf, 1, got, avi_fp);
+                        if (got & 1u) fputc(0, avi_fp);
+                        rec_audio_samples += got / AVI_AUDIO_BLOCK_ALIGN;
+                        avail = xStreamBufferBytesAvailable(audio_stream_buf);
+                    }
+                }
+                ESP_LOGD(TAG, "[FRAME %"PRIu32"] jpg=%zuB audio_smp=%"PRIu32,
+                         rec_frame_count, jpg_len, rec_audio_samples);
+            } else {
+                ESP_LOGE(TAG, "[WRITE TASK] frame2jpg failed at frame %"PRIu32, rec_frame_count);
+            }
+        }
+
+        // 归还缓冲槽
+        xQueueSend(s_rec_free_queue, &buf_idx, portMAX_DELAY);
+    }
+
+    ESP_LOGI(TAG, "Write task exiting: frames=%"PRIu32, rec_frame_count);
+    s_write_task_handle = NULL;
+    vTaskDelete(NULL);
+}
+
+// ============================================================
 //  摄像头预览任务（同时处理拍照 / 录制 / 收尾）
 // ============================================================
 static void task_process_camera(void *arg)
 {
     ESP_LOGI(TAG, "Preview task started on core %d", xPortGetCoreID());
-    uint32_t dbg_prev_frame_tick = 0;  // 上一帧写入时的 tick，用于诊断实际帧率
 
     while (icon_flag == 4) {
         camera_fb_t *frame = esp_camera_fb_get();
@@ -895,74 +991,42 @@ static void task_process_camera(void *arg)
             do_capture(frame);
         }
 
-        // ② 以目标帧率写入 AVI 帧
+        // ② 以目标帧率触发录制帧（非阻塞：取空闲槽 → memcpy → 放入就绪队列）
+        // 若三个槽均被写入任务占用（SD 写入堵塞），则跳过本帧（预览不受影响）
         if (rec_state == REC_RECORDING && avi_fp != NULL) {
             uint32_t now = xTaskGetTickCount();
             if ((now - last_rec_tick) >= pdMS_TO_TICKS(1000u / AVI_TARGET_FPS)) {
-                last_rec_tick = now;
-
-                uint8_t *jpg_buf = NULL;
-                size_t   jpg_len = 0;
-                uint32_t dbg_t0 = xTaskGetTickCount();  // 诊断：JPEG 编码开始时间
-                if (frame2jpg(frame, 70, &jpg_buf, &jpg_len)) {
-                    uint32_t dbg_t1 = xTaskGetTickCount();  // 诊断：JPEG 完成时间
-
-                    write_fourcc(avi_fp, "00dc");
-                    write_u32le(avi_fp, (uint32_t)jpg_len);
-                    fwrite(jpg_buf, 1, jpg_len, avi_fp);
-                    if (jpg_len & 1u) fputc(0, avi_fp);  // AVI 2 字节对齐
-                    free(jpg_buf);
-                    rec_frame_count++;
-
-                    // 诊断：帧间隔 + 编码耗时 + 音频缓冲情况
-                    uint32_t dbg_interval = (dbg_prev_frame_tick == 0) ? 0
-                        : (now - dbg_prev_frame_tick) * portTICK_PERIOD_MS;
-                    dbg_prev_frame_tick = now;
-                    uint32_t dbg_jpg_ms = (dbg_t1 - dbg_t0) * portTICK_PERIOD_MS;
-                    size_t dbg_audio_before = (audio_stream_buf != NULL)
-                        ? xStreamBufferBytesAvailable(audio_stream_buf) : 0;
-
-                    // 写完视频帧后，循环排空 StreamBuffer 中所有积累的音频（写多个 01wb chunk）
-                    // 必须全部排空，否则 StreamBuffer 溢出丢音 → 音频缺失或播放器强制加速同步
-                    if (audio_stream_buf != NULL) {
-                        size_t avail = xStreamBufferBytesAvailable(audio_stream_buf);
-                        while (avail >= (size_t)AVI_AUDIO_BLOCK_ALIGN) {
-                            size_t to_get = (avail > sizeof(s_audio_drain_buf))
-                                            ? sizeof(s_audio_drain_buf) : avail;
-                            to_get = (to_get / AVI_AUDIO_BLOCK_ALIGN) * AVI_AUDIO_BLOCK_ALIGN;
-                            size_t got = xStreamBufferReceive(audio_stream_buf,
-                                                              s_audio_drain_buf, to_get, 0);
-                            got = (got / AVI_AUDIO_BLOCK_ALIGN) * AVI_AUDIO_BLOCK_ALIGN;
-                            if (got == 0) break;
-                            write_fourcc(avi_fp, "01wb");
-                            write_u32le(avi_fp, (uint32_t)got);
-                            fwrite(s_audio_drain_buf, 1, got, avi_fp);
-                            if (got & 1u) fputc(0, avi_fp);
-                            rec_audio_samples += got / AVI_AUDIO_BLOCK_ALIGN;
-                            avail = xStreamBufferBytesAvailable(audio_stream_buf);
-                        }
-                    }
-
-                    size_t dbg_audio_after = (audio_stream_buf != NULL)
-                        ? xStreamBufferBytesAvailable(audio_stream_buf) : 0;
-                    ESP_LOGI(TAG, "[FRAME %"PRIu32"] interval=%"PRIu32"ms jpg_enc=%"PRIu32"ms "
-                             "jpg=%zuB audio_buf=%u->%u B drained=%u B total_audio_smp=%"PRIu32,
-                             rec_frame_count, dbg_interval, dbg_jpg_ms, jpg_len,
-                             (unsigned)dbg_audio_before, (unsigned)dbg_audio_after,
-                             (unsigned)(dbg_audio_before - dbg_audio_after),
-                             rec_audio_samples);
-                } else {
-                    ESP_LOGE(TAG, "[FRAME SKIP] frame2jpg failed at frame %"PRIu32, rec_frame_count);
+                // 关键修复：使用 += 而非 = now，防止摄像头帧率（如20fps）与目标帧率（15fps）
+                // 不整除时触发大规模丢帧（= now 时每2帧录1帧=10fps；+= 时~14.7fps）
+                last_rec_tick += pdMS_TO_TICKS(1000u / AVI_TARGET_FPS);
+                // 防漂移：若落后超过25ms（发生长时间停顿后），重置到当前-1帧窗口
+                if ((int32_t)(now - last_rec_tick) > (int32_t)pdMS_TO_TICKS(1000u / AVI_TARGET_FPS + 25u)) {
+                    last_rec_tick = now - pdMS_TO_TICKS(1000u / AVI_TARGET_FPS);
+                }
+                uint8_t buf_idx;
+                if (s_rec_free_queue != NULL &&
+                    xQueueReceive(s_rec_free_queue, &buf_idx, 0) == pdTRUE) {
+                    memcpy(s_rec_bufs[buf_idx], frame->buf, 320u * 240u * 2u);
+                    xQueueSend(s_rec_ready_queue, &buf_idx, 0);
                 }
             }
         }
 
-        // ③ 完成录制（在本任务内安全执行，无并发 fwrite）
+        // ③ 完成录制
         if (rec_state == REC_FINALIZING) {
-            // 等待音频采集任务自然退出（rec_state!=RECORDING 时音频任务循环退出）
+            // 步骤1：向就绪队列推入哨兵（0xFF），写入任务处理完所有已积压帧后看到哨兵才退出
+            if (s_write_task_handle != NULL && s_rec_ready_queue != NULL) {
+                uint8_t sentinel = 0xFF;
+                xQueueSend(s_rec_ready_queue, &sentinel, pdMS_TO_TICKS(5000));
+                while (s_write_task_handle != NULL) { vTaskDelay(pdMS_TO_TICKS(10)); }
+            }
+            if (s_rec_ready_queue != NULL) { vQueueDelete(s_rec_ready_queue); s_rec_ready_queue = NULL; }
+            if (s_rec_free_queue  != NULL) { vQueueDelete(s_rec_free_queue);  s_rec_free_queue  = NULL; }
+
+            // 步骤2：等待音频采集任务自然退出
             while (audio_task_handle != NULL) { vTaskDelay(pdMS_TO_TICKS(10)); }
 
-            // 排空 StreamBuffer 中剩余的音频数据
+            // 步骤3：排空 StreamBuffer 中剩余的音频数据
             if (audio_stream_buf != NULL && avi_fp != NULL) {
                 size_t avail = xStreamBufferBytesAvailable(audio_stream_buf);
                 while (avail >= (size_t)AVI_AUDIO_BLOCK_ALIGN) {
@@ -1004,10 +1068,16 @@ static void task_process_camera(void *arg)
             rec_state = REC_IDLE;
         }
 
-        // ④ 预览刷新
-        img_camera_dsc.data = frame->buf;
+        // ④ 预览刷新（先 memcpy 到独立缓冲，再归还 frame，消除 DMA 并发读写撕裂）
+        if (s_preview_buf != NULL) {
+            memcpy(s_preview_buf, frame->buf, 320u * 240u * 2u);
+            esp_camera_fb_return(frame);
+            img_camera_dsc.data = s_preview_buf;
+        } else {
+            img_camera_dsc.data = frame->buf;
+            esp_camera_fb_return(frame);
+        }
         lv_img_set_src(img_camera, &img_camera_dsc);
-        esp_camera_fb_return(frame);
     }
 
     ESP_LOGI(TAG, "Preview task exiting (icon_flag=%d)", icon_flag);
@@ -1015,6 +1085,14 @@ static void task_process_camera(void *arg)
     // 若退出时仍在录制（用户按回退），此处做最终收尾
     if ((rec_state == REC_RECORDING || rec_state == REC_FINALIZING) && avi_fp != NULL) {
         ESP_LOGI(TAG, "Finalizing AVI on exit...");
+        // 先停止写入任务（发哨兵，等其排空队列后退出）
+        if (s_write_task_handle != NULL && s_rec_ready_queue != NULL) {
+            uint8_t sentinel = 0xFF;
+            xQueueSend(s_rec_ready_queue, &sentinel, pdMS_TO_TICKS(5000));
+            while (s_write_task_handle != NULL) { vTaskDelay(pdMS_TO_TICKS(10)); }
+        }
+        if (s_rec_ready_queue != NULL) { vQueueDelete(s_rec_ready_queue); s_rec_ready_queue = NULL; }
+        if (s_rec_free_queue  != NULL) { vQueueDelete(s_rec_free_queue);  s_rec_free_queue  = NULL; }
         // 等待音频任务退出
         while (audio_task_handle != NULL) { vTaskDelay(pdMS_TO_TICKS(10)); }
         // 释放 StreamBuffer
@@ -1029,6 +1107,12 @@ static void task_process_camera(void *arg)
     // 等待查看任务结束
     while (view_task_running) {
         vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    // 释放预览缓冲和三个录制帧缓冲
+    if (s_preview_buf != NULL) { heap_caps_free(s_preview_buf); s_preview_buf = NULL; }
+    for (int _i = 0; _i < REC_BUF_COUNT; _i++) {
+        if (s_rec_bufs[_i] != NULL) { heap_caps_free(s_rec_bufs[_i]); s_rec_bufs[_i] = NULL; }
     }
 
     lvgl_port_lock(0);
@@ -1079,6 +1163,18 @@ void camera_event_handler(lv_event_t *e)
 {
     ESP_LOGI(TAG, "Entering camera app");
     bsp_camera_init();
+
+    // 分配预览专用缓冲（150KB PSRAM，防撕裂）和三个录制帧缓冲（防果冻+吸收SD毛刺）
+    if (s_preview_buf == NULL) {
+        s_preview_buf = heap_caps_malloc(320u * 240u * 2u, MALLOC_CAP_SPIRAM);
+        if (s_preview_buf == NULL) ESP_LOGE(TAG, "s_preview_buf alloc failed");
+    }
+    for (int _i = 0; _i < REC_BUF_COUNT; _i++) {
+        if (s_rec_bufs[_i] == NULL) {
+            s_rec_bufs[_i] = heap_caps_malloc(320u * 240u * 2u, MALLOC_CAP_SPIRAM);
+            if (s_rec_bufs[_i] == NULL) ESP_LOGE(TAG, "s_rec_bufs[%d] alloc failed", _i);
+        }
+    }
 
     if (sdmmc_card != NULL) {
         init_photo_counter();

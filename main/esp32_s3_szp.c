@@ -631,9 +631,9 @@ void bsp_camera_init(void)
     config.pixel_format = PIXFORMAT_RGB565;
     config.frame_size = FRAMESIZE_QVGA;
     config.jpeg_quality = 12;
-    config.fb_count = 2;
+    config.fb_count = 3;
     config.fb_location = CAMERA_FB_IN_PSRAM;
-    config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+    config.grab_mode = CAMERA_GRAB_LATEST;
     
     ESP_LOGI(TAG, "Camera config: sccb_i2c_port=%d, pin_sccb_sda=%d, pin_sccb_scl=%d", config.sccb_i2c_port, config.pin_sccb_sda, config.pin_sccb_scl);
 
