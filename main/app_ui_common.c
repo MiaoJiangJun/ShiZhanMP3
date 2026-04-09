@@ -1,4 +1,5 @@
 #include "app_ui_common.h"
+#include <time.h>
 
 lv_obj_t *main_obj;
 lv_obj_t *main_text_label;
@@ -47,14 +48,12 @@ static void _show_disabled_page(int flag_val)
 
 /* 姿态传感器 */
 #if !FEATURE_ATTITUDE_EN
-void att_event_handler(lv_event_t *e)   { _show_disabled_page(1); }
+void view_attitude_show(lv_event_t *e)   { _show_disabled_page(1); }
 #endif
 
 /* 音乐播放器 */
 #if !FEATURE_MUSIC_EN
-void music_event_handler(lv_event_t *e) { _show_disabled_page(2); }
-void mp3_player_init(void)  {}
-void music_ui(void)         {}
+void view_music_show(lv_event_t *e)      { _show_disabled_page(2); }
 void ai_gui_in(void)        {}
 void ai_gui_out(void)       {}
 void ai_play(void)          {}
@@ -64,25 +63,27 @@ void ai_prev_music(void)    {}
 void ai_next_music(void)    {}
 void ai_volume_up(void)     {}
 void ai_volume_down(void)   {}
-/* ai_open_icon1~6 和 ai_tuichu 定义在 ui_main_page.c，始终编译，此处不需要桩 */
+/* ai_open_icon1~6 和 ai_tuichu 定义在 view_main.c，始终编译，此处不需要桩 */
 #endif
 
 /* SD 卡 */
 #if !FEATURE_SDCARD_EN
-void sdcard_event_handler(lv_event_t *e) { _show_disabled_page(3); }
+void view_sdcard_show(lv_event_t *e)     { _show_disabled_page(3); }
 #endif
 
 /* 摄像头 */
 #if !FEATURE_CAMERA_EN
-void camera_event_handler(lv_event_t *e) { _show_disabled_page(4); }
+void view_camera_show(lv_event_t *e)     { _show_disabled_page(4); }
 #endif
 
 /* WiFi 设置 */
 #if !FEATURE_WIFI_EN
-void wifiset_event_handler(lv_event_t *e) { _show_disabled_page(5); }
+void view_wifi_show(lv_event_t *e)                       { _show_disabled_page(5); }
+/* wifi_ctrl 未编译时提供空桩，保证 view_main.c 链接成功 */
+void wifi_ctrl_set_sntp_cb(void (*cb)(struct tm *ti))    { (void)cb; }
 #endif
 
 /* 蓝牙控制器 */
 #if !FEATURE_BLUETOOTH_EN
-void btset_event_handler(lv_event_t *e)  { _show_disabled_page(6); }
+void view_bluetooth_show(lv_event_t *e)  { _show_disabled_page(6); }
 #endif

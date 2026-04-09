@@ -758,7 +758,9 @@ esp_err_t bsp_sdcard_mount(void)
 
 esp_err_t bsp_sdcard_unmount(void)
 {
-    return esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, sdmmc_card);
+    esp_err_t ret = esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, sdmmc_card);
+    sdmmc_card = NULL;  /* 防止悬空指针：unmount 后 FAT VFS 已注销，指针不再有效 */
+    return ret;
 }
 /**********************    SD卡 ↑  ************************/
 /**********************************************************/

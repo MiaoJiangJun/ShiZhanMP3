@@ -1,14 +1,10 @@
 #pragma once
 
 /*********************** 开机界面 ****************************/
-void lv_gui_start(void);
+void view_boot_show(void);
 
 /*********************** 主界面 ****************************/
-void lv_main_page(void);
-
-/*********************** 音乐播放器 ****************************/
-void mp3_player_init(void);
-void music_ui(void);
+void view_main_show(void);
 
 /*********************** AI 语音控制接口 ****************************/
 void ai_gui_in(void);
