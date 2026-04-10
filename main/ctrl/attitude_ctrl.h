@@ -37,3 +37,19 @@ esp_err_t attitude_ctrl_start(attitude_cb_t cb);
  *        必须在 LVGL 任务上下文（或持有 LVGL 锁时）调用。
  */
 void attitude_ctrl_stop(void);
+
+/**
+ * @brief 直接读取传感器并返回归一化重力分量（线程安全，可在任意任务中调用）。
+ *        仅在 attitude_ctrl_start 成功（收到 ATTITUDE_EVT_INIT_OK）后才可用。
+ *
+ * 返回值 gx/gy 为 g 单位（约 -1.0 ~ +1.0，对应 ±90° 倾斜）。
+ */
+typedef struct {
+    float gx;       /**< flip_step 重力 X 输入：sin(AngleX)，范围 -1~+1 */
+    float gy;       /**< flip_step 重力 Y 输入：sin(AngleY)，范围 -1~+1 */
+    float angle_x;  /**< QMI8658 倾角 X（度），用于调试显示 */
+    float angle_y;  /**< QMI8658 倾角 Y（度） */
+    float angle_z;  /**< QMI8658 倾角 Z（度） */
+} fluid_grav_t;
+
+fluid_grav_t attitude_ctrl_get_grav(void);

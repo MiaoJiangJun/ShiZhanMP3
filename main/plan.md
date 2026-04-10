@@ -415,3 +415,234 @@ if (s_idx1_buf != NULL) {
 
 ---
 
+---
+
+# 电子流体模拟器改造计划（view_attitude 重写）
+
+> 将姿态 app（`view_attitude.c`）改造为基于 FLIP 粒子流体算法的液体模拟器，液体随板卡晃动而真实流动。
+
+---
+
+## 一、功能概述
+
+点击姿态应用图标后，全屏显示一片蓝色流体（约占屏幕下半部分）；倾斜/晃动板卡，流体在重力牵引下向低侧聚集，具备真实水面波动和惯性效果。界面仅有一个半透明返回按钮（左上角）。
+
+---
+
+## 二、核心算法来源：`bottle_of_ocean5-main/flip.cpp`
+
+该开源工程使用 **FLIP（Fluid Implicit Particles）粒子-网格流体算法**，是 PIC 与 FLIP 的混合方案，具备真实不可压缩流体表现。
+
+关键结论：
+- `flip.h / flip.cpp` 为**纯 C**（仅依赖 `<math.h> <stdlib.h> <string.h>`），**无任何 Arduino 依赖**，可直接移植进 ESP-IDF 工程
+- 对外 API 极简，只需 4 个函数：
+
+| 函数 | 说明 |
+|------|------|
+| `flip_create(sim_w, sim_h, W, H, fill_ratio)` | 创建模拟器，内部一次性分配所有缓冲 |
+| `flip_step(f, dt, gx, gy)` | 推进一帧，`gx/gy` 为重力分量（归一化 g 单位） |
+| `flip_get_led_grid(f, grid, W, H)` | 输出 W×H 密度网格，每格值域约 [0, 20] |
+| `flip_destroy(f)` | 释放所有内存 |
+
+- `flip_set_gravity_scale(f, 9.81f)` 设置重力缩放，传入的 gx/gy 为 **g 单位**（0~1.5）
+
+---
+
+## 三、模拟网格与屏幕分辨率映射
+
+屏幕 320×240，两套备选方案：
+
+| 方案 | 模拟网格 | 每格像素 | 模拟内存（PSRAM） | 渲染负载 | 视觉效果 |
+|------|---------|---------|----------------|---------|---------|
+| A（保守） | **40×30** | 8×8 px | ~70 KB | 极低 | 较粗糙 |
+| **B（推荐）** | **80×60** | **4×4 px** | **~350 KB PSRAM** | **中等** | **细腻** |
+
+选择 **方案 B（80×60）**，设备有 8 MB PSRAM，350 KB 无压力。
+
+---
+
+## 四、重力数据获取
+
+**来源**：已有 QMI8658（`attitude_ctrl`） → `qmi8658_fetch_angleFromAcc()` 读倾角
+
+**转换公式**（角度 → g 单位重力分量，无需额外驱动修改）：
+```c
+// AngleX/AngleY 单位：度（°），输出为归一化 g（传给 flip_step）
+float gx = sinf(qmi.AngleX * (M_PI / 180.0f));  // 范围约 [-1, 1]
+float gy = sinf(qmi.AngleY * (M_PI / 180.0f));
+```
+数学正确性：加速度计静止测量的倾角 θ，水平分量即 g·sin(θ)。
+
+**问题**：现有定时器 200 ms/次（5 Hz），流体需要 30 fps 读取。
+
+**解决方案（最小改动）**：在 `attitude_ctrl.h/c` 新增一个原子读接口，供模拟任务直接轮询，不走 LVGL timer：
+
+```c
+// attitude_ctrl.h 新增（2 行）
+typedef struct { float gx; float gy; bool valid; } fluid_grav_t;
+fluid_grav_t attitude_ctrl_get_grav(void);  // 线程安全，任意任务可调用
+```
+`attitude_ctrl.c` 中维护 `volatile float s_gx, s_gy; volatile bool s_grav_valid;`，在原 200 ms 定时器中更新（保持现有频率；晃动感知延迟约 200 ms，若效果不佳可将定时器改为 33 ms）。
+
+---
+
+## 五、任务架构
+
+```
+[LVGL 主任务]            [流体模拟任务  Core 1, Prio 5]
+    |                           |
+    | view_attitude_show()      |
+    |──启动──────────────────→  ① flip_create(80×60, fill=0.4)
+    |                           ② 分配 rgb565_buf[320×240×2] (PSRAM)
+    |                           ③ 构建颜色 LUT（256 级）
+    |                           ④ 循环 @30 fps:
+    |                           │  vTaskDelayUntil(33ms)
+    |                           │  grav = attitude_ctrl_get_grav()
+    |                           │  flip_step(f, 1/30, grav.gx, grav.gy)
+    |                           │  flip_get_led_grid → density_grid
+    |                           │  s_render_to_buf()（density→rgb565_buf）
+    |                           │  lvgl_port_lock
+    |                           │  lv_obj_invalidate(s_canvas)
+    |                           │  lvgl_port_unlock
+    |                           │  检测 s_stop_flag → break
+    |                           ⑤ 清理：flip_destroy; heap_caps_free(buf)
+    | s_btn_back_cb()──→ stop   │  lvgl_port_lock→lv_obj_del→unlock
+    |   s_stop_flag=true        ⑥ vTaskDelete(NULL)
+```
+
+---
+
+## 六、渲染管线（密度 → RGB565 画面）
+
+### 6.1 颜色 LUT（任务初始化时一次性计算）
+
+| 密度值 | 含义 | 颜色（RGB888） |
+|--------|------|---------------|
+| 0.0    | 无水 / 背景 | #0A1628（极深蓝） |
+| 0.3    | 水面边缘 | #0D3A6B |
+| 1.0    | 标准水体 | #1565C0 |
+| 2.0+   | 密集水 | #29B6F6（亮蓝） |
+
+256 级线性插值，预计算为 `uint16_t s_color_lut[256]`（0.5 KB，内部 RAM）。
+
+### 6.2 单帧渲染伪代码
+
+```c
+// density_grid[x*60+y]，值域 [0, 20]（LED_VAL_MAX_F = 20）
+for (int cx = 0; cx < 80; cx++) {
+    for (int cy = 0; cy < 60; cy++) {
+        float d = density_grid[cx * 60 + cy];
+        d = fmaxf(0.f, fminf(d, 20.f));
+        uint8_t idx = (uint8_t)(d * 255.f / 20.f);  // 归一化 [0,255]
+        uint16_t px  = s_color_lut[idx];
+        int px_x = cx * 4, px_y = cy * 4;
+        for (int dy = 0; dy < 4; dy++)
+            for (int dx = 0; dx < 4; dx++)
+                s_rgb565_buf[(px_y+dy)*320 + (px_x+dx)] = px;
+    }
+}
+```
+
+### 6.3 LVGL Canvas 接入方式
+
+```c
+// view_attitude_show() 初始化时：
+s_canvas = lv_canvas_create(lv_scr_act());
+lv_canvas_set_buffer(s_canvas, s_rgb565_buf, 320, 240, LV_IMG_CF_TRUE_COLOR);
+lv_obj_set_size(s_canvas, 320, 240);
+lv_obj_align(s_canvas, LV_ALIGN_TOP_LEFT, 0, 0);
+
+// 模拟任务每帧写入 s_rgb565_buf 后：
+lvgl_port_lock(portMAX_DELAY);
+lv_obj_invalidate(s_canvas);   // 通知 LVGL 重绘
+lvgl_port_unlock();
+```
+
+---
+
+## 七、UI 布局（320×240）
+
+```
++----------------------------------+  y=0
+|  [← 返回]                       |  ← 半透明黑底按钮（50×40，左上角）
+|                                  |
+|   LVGL Canvas 320×240（全屏）    |
+|   [流体渲染画面]                  |
+|                                  |
++----------------------------------+  y=240
+```
+
+返回按钮在 canvas 之上（z-order 更高），点击后设 `s_stop_flag = true`。
+
+---
+
+## 八、文件变更摘要
+
+### 8.1 新增文件
+
+| 路径 | 说明 |
+|------|------|
+| `main/sim/flip.h` | 从 `bottle_of_ocean5-main/flip.h` 直接复制 |
+| `main/sim/flip.cpp` | 从 `bottle_of_ocean5-main/flip.cpp` 复制，将所有 `malloc/calloc/free` 替换为 PSRAM 版本（约 20 处，全在 `flip_create/flip_destroy`） |
+
+**PSRAM 替换规则**（flip.cpp 唯一修改点）：
+```c
+// malloc(bytes)  → heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+// calloc(n, sz)  → ({ void *p=heap_caps_malloc((n)*(sz), MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT); if(p) memset(p,0,(n)*(sz)); p; })
+// free(p)        → heap_caps_free(p)
+```
+
+### 8.2 修改文件
+
+| 文件 | 修改内容 |
+|------|---------|
+| `main/CMakeLists.txt` | `SRCS` 中增加 `"sim/flip.cpp"` |
+| `main/ctrl/attitude_ctrl.h` | 新增 `fluid_grav_t` 结构体和 `attitude_ctrl_get_grav()` 声明 |
+| `main/ctrl/attitude_ctrl.c` | 新增 `s_gx/s_gy/s_grav_valid` 缓存，`s_timer_cb` 同步更新，实现 `attitude_ctrl_get_grav()` |
+| `main/view/view_attitude.c` | **完全重写**：删除 XYZ 进度条，改为流体模拟器 |
+| `main/view/view_attitude.h` | **无需改动**（`view_attitude_show` 接口不变） |
+
+---
+
+## 九、内存估算
+
+| 缓冲 | 大小 | 位置 |
+|------|------|------|
+| FlipFluid：网格数组（8 个 float 数组 + cell_type，82×62 格） | ~185 KB | PSRAM |
+| FlipFluid：粒子数据（pos/vel/density + 3 个查找表，约 2000 粒子） | ~100 KB | PSRAM |
+| RGB565 帧缓冲（320×240×2） | 150 KB | PSRAM |
+| density_grid 临时（80×60×4） | ~19 KB | 任务栈（内部 RAM） |
+| 颜色 LUT（256×2） | 0.5 KB | 内部 RAM |
+| **合计 PSRAM** | **~435 KB** | PSRAM |
+
+与视频播放器（~470 KB）量级相当，均属同一量级，不并发使用无冲突。
+
+---
+
+## 十、关键注意事项
+
+1. **flip.cpp C++ 编译**：文件为 `.cpp`，ESP-IDF 用 C++ 编译器处理。`flip.h` 已有 `extern "C"` 包裹，在 C 文件中 `#include "sim/flip.h"` 无需额外处理。
+
+2. **LVGL 锁策略**：`task_fluid_sim` 写入 `s_rgb565_buf` 时**无需加锁**（LVGL 只在 `lv_obj_invalidate` 后的 render cycle 才读缓冲区，写入期间 LVGL 不读，仅 invalidate 那一行需要锁）。
+
+3. **退出时序**：`s_btn_back_cb` 仅设 flag，不等待任务结束（避免在 LVGL 事件中阻塞）；模拟任务自行负责完整清理和删除 LVGL 对象。
+
+4. **重力轴方向**：QMI8658 的 AngleX/AngleY 与液体流动方向需实测后在 `task_fluid_sim` 中调整符号（`-gx` 或交换 gx/gy），不影响 flip 内核逻辑。
+
+5. **fill_ratio 调参**：`flip_create(..., 0.4f)` 约填充 40% 容积。可在 0.3～0.6 之间调整以改变水量视觉效果。
+
+6. **帧率说明**：由于 `lvgl_port_lock` 竞争，实际帧率约 20-25 fps，视觉流畅度足够。若需提升可将 solver 品质调低：`flip_set_solver_quality(f, 1, 5, 0.9f)`（压力迭代从 10 次降到 5 次）。
+
+---
+
+## 十一、实施顺序
+
+```
+Step 1  创建 main/sim/ 目录，复制 flip.h/flip.cpp，修改内存分配函数
+Step 2  CMakeLists.txt 添加 "sim/flip.cpp"
+Step 3  attitude_ctrl.h/c 新增 fluid_grav_t + attitude_ctrl_get_grav()
+Step 4  完全重写 view_attitude.c（保留文件名和 view_attitude_show 函数签名）
+Step 5  编译，修复错误（主要是头文件路径、C/C++ 互调）
+Step 6  烧录测试，调整重力轴符号和颜色调色板
+```
+

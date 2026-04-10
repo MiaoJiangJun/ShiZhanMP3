@@ -37,6 +37,7 @@ if(FEATURE_ATTITUDE)
     list(APPEND APP_SRCS
         "ctrl/attitude_ctrl.c"
         "view/view_attitude.c"
+        "service/flip_sim.c"
     )
     list(APPEND FEATURE_DEFS "FEATURE_ATTITUDE_EN=1")
 else()
@@ -103,5 +104,5 @@ idf_component_register(SRCS ${APP_SRCS}
                        INCLUDE_DIRS "." "bt" "bsp" "service" "ctrl" "view")
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE ${FEATURE_DEFS})
-spiffs_create_partition_image(storage ../spiffs FLASH_IN_PROJECT)
+# spiffs_create_partition_image(storage ../spiffs FLASH_IN_PROJECT)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-unused-const-variable)
