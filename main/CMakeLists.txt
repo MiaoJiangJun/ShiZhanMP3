@@ -8,6 +8,7 @@ set(FEATURE_SDCARD    1)   # SD 卡文件浏览
 set(FEATURE_CAMERA    1)   # 摄像头
 set(FEATURE_WIFI      1)   # WiFi 设置
 set(FEATURE_BLUETOOTH 1)   # 蓝牙控制器
+set(FEATURE_NOVEL     1)   # 小说阅读器（当前为占位实现）
 # ============================================================
 
 # 基础源文件（始终编译）
@@ -97,6 +98,25 @@ if(FEATURE_BLUETOOTH)
     list(APPEND FEATURE_DEFS "FEATURE_BLUETOOTH_EN=1")
 else()
     list(APPEND FEATURE_DEFS "FEATURE_BLUETOOTH_EN=0")
+endif()
+
+# 小说阅读器
+if(FEATURE_NOVEL)
+    list(APPEND APP_SRCS "view/view_novel.c")
+    list(APPEND FEATURE_DEFS "FEATURE_NOVEL_EN=1")
+else()
+    list(APPEND FEATURE_DEFS "FEATURE_NOVEL_EN=0")
+endif()
+
+# 小说阅读器
+if(FEATURE_NOVEL)
+    list(APPEND APP_SRCS
+        "ctrl/novel_ctrl.c"
+        "view/view_novel.c"
+    )
+    list(APPEND FEATURE_DEFS "FEATURE_NOVEL_EN=1")
+else()
+    list(APPEND FEATURE_DEFS "FEATURE_NOVEL_EN=0")
 endif()
 
 idf_component_register(SRCS ${APP_SRCS}

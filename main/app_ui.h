@@ -22,5 +22,6 @@ void ai_open_icon3(void);
 void ai_open_icon4(void);
 void ai_open_icon5(void);
 void ai_open_icon6(void);
+void ai_open_icon7(void);
 void ai_tuichu(void);
 

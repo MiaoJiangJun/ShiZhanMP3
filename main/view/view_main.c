@@ -1,7 +1,9 @@
 /**
  * @file view_main.c
- * @brief 主界面：6 个应用图标 + 状态栏 + SNTP 时间显示。
+ * @brief 主界面：多页应用图标网格（左右滑动翻页） + 状态栏 + SNTP 时间显示。
  *        各应用通过 view_xxx_show() 调用，不再依赖 xxx_event_handler 命名。
+ *        第 0 页：姿态、音乐、SD 卡、摄像头、WiFi、蓝牙；
+ *        第 1 页：小说阅读器（后续扩展）。
  */
 #include "view_main.h"
 #include "app_ui_common.h"
@@ -11,6 +13,7 @@
 #include "view_camera.h"
 #include "view_wifi.h"
 #include "view_bluetooth.h"
+#include "view_novel.h"
 #if FEATURE_WIFI_EN
 #include "ctrl/wifi_ctrl.h"
 #endif
@@ -22,6 +25,11 @@ static const char *TAG = "view_main";
 static lv_obj_t  *s_date_label     = NULL;
 static lv_obj_t  *s_time_label     = NULL;
 static lv_timer_t *s_time_timer    = NULL;
+
+/* ---------- 翻页相关对象 ---------- */
+static lv_obj_t  *s_tileview       = NULL;
+static lv_obj_t  *s_tile[2]        = {NULL, NULL};  /* 第0页、第1页 */
+static lv_obj_t  *s_dot[2]         = {NULL, NULL};  /* 页面指示点   */
 
 /* ---------- 时钟定时器（1 s 更新时间） ---------- */
 static void s_time_update_cb(lv_timer_t *timer)
@@ -73,6 +81,18 @@ static void s_on_sntp_ready(struct tm *ti)
     ESP_LOGI(TAG, "SNTP ready, date/time labels created");
 }
 
+/* ---------- 翻页指示点更新回调 ---------- */
+static void s_tileview_change_cb(lv_event_t *e)
+{
+    lv_obj_t *tv   = lv_event_get_target(e);
+    lv_obj_t *tile = lv_tileview_get_tile_act(tv);
+    for (int i = 0; i < 2; i++) {
+        lv_color_t c = (tile == s_tile[i]) ? lv_color_hex(0xffffff)
+                                           : lv_color_hex(0x888888);
+        lv_obj_set_style_bg_color(s_dot[i], c, 0);
+    }
+}
+
 /* ---------- 公共入口 ---------- */
 void view_main_show(void)
 {
@@ -116,7 +136,7 @@ void view_main_show(void)
     lv_label_set_text(main_text_label, "欢迎使用立创实战派开发板");
     lv_obj_align_to(main_text_label, main_obj, LV_ALIGN_TOP_LEFT, 8, 5);
 
-    /* 图标按钮样式 */
+    /* 图标按钮公共样式 */
     static lv_style_t s_btn_style;
     lv_style_init(&s_btn_style);
     lv_style_set_radius(&s_btn_style, 16);
@@ -127,13 +147,36 @@ void view_main_show(void)
     lv_style_set_width(&s_btn_style, 80);
     lv_style_set_height(&s_btn_style, 80);
 
-    /* ---- 6 个应用图标 ---- */
+    /* ---- 翻页容器（tileview）：位于状态栏下方，底部留出页面指示点空间 ---- */
+    /* 高度 192 = 240 - 38（状态栏）- 10（底部留白）；各行在 tile 内的 y 坐标
+     * 等于原 main_obj 坐标减去 tileview 起始偏移 38：row1=12，row2=109。     */
+    s_tileview = lv_tileview_create(main_obj);
+    lv_obj_set_size(s_tileview, 320, 192);
+    lv_obj_set_pos(s_tileview, 0, 38);
+    lv_obj_set_style_bg_opa(s_tileview, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_tileview, 0, 0);
+    lv_obj_set_style_pad_all(s_tileview, 0, 0);
+    lv_obj_set_scrollbar_mode(s_tileview, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_scroll_dir(s_tileview, LV_DIR_HOR);
+    lv_obj_add_event_cb(s_tileview, s_tileview_change_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    /* 第 0 页（LV_DIR_HOR：可向右翻到第 1 页） */
+    s_tile[0] = lv_tileview_add_tile(s_tileview, 0, 0, LV_DIR_HOR);
+    lv_obj_set_style_bg_opa(s_tile[0], LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(s_tile[0], 0, 0);
+
+    /* 第 1 页（LV_DIR_HOR：可向左翻回第 0 页） */
+    s_tile[1] = lv_tileview_add_tile(s_tileview, 1, 0, LV_DIR_HOR);
+    lv_obj_set_style_bg_opa(s_tile[1], LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(s_tile[1], 0, 0);
+
+    /* ---- 第 0 页：原有 6 个应用图标 ---- */
 
     /* 图标1: 姿态传感器 */
-    lv_obj_t *icon1 = lv_btn_create(main_obj);
+    lv_obj_t *icon1 = lv_btn_create(s_tile[0]);
     lv_obj_add_style(icon1, &s_btn_style, 0);
     lv_obj_set_style_bg_color(icon1, lv_color_hex(0x30a830), 0);
-    lv_obj_set_pos(icon1, 15, 50);
+    lv_obj_set_pos(icon1, 15, 12);
     lv_obj_add_event_cb(icon1, view_attitude_show, LV_EVENT_CLICKED, NULL);
     lv_obj_t *img1 = lv_img_create(icon1);
     LV_IMG_DECLARE(img_att_icon);
@@ -141,10 +184,10 @@ void view_main_show(void)
     lv_obj_align(img1, LV_ALIGN_CENTER, 0, 0);
 
     /* 图标2: 音乐播放器 */
-    lv_obj_t *icon2 = lv_btn_create(main_obj);
+    lv_obj_t *icon2 = lv_btn_create(s_tile[0]);
     lv_obj_add_style(icon2, &s_btn_style, 0);
     lv_obj_set_style_bg_color(icon2, lv_color_hex(0xf87c30), 0);
-    lv_obj_set_pos(icon2, 120, 50);
+    lv_obj_set_pos(icon2, 120, 12);
     lv_obj_add_event_cb(icon2, view_music_show, LV_EVENT_CLICKED, NULL);
     lv_obj_t *img2 = lv_img_create(icon2);
     LV_IMG_DECLARE(img_music_icon);
@@ -152,10 +195,10 @@ void view_main_show(void)
     lv_obj_align(img2, LV_ALIGN_CENTER, 0, 0);
 
     /* 图标3: SD 卡 */
-    lv_obj_t *icon3 = lv_btn_create(main_obj);
+    lv_obj_t *icon3 = lv_btn_create(s_tile[0]);
     lv_obj_add_style(icon3, &s_btn_style, 0);
     lv_obj_set_style_bg_color(icon3, lv_color_hex(0x008b8b), 0);
-    lv_obj_set_pos(icon3, 225, 50);
+    lv_obj_set_pos(icon3, 225, 12);
     lv_obj_add_event_cb(icon3, view_sdcard_show, LV_EVENT_CLICKED, NULL);
     lv_obj_t *img3 = lv_img_create(icon3);
     LV_IMG_DECLARE(img_sd_icon);
@@ -163,10 +206,10 @@ void view_main_show(void)
     lv_obj_align(img3, LV_ALIGN_CENTER, 0, 0);
 
     /* 图标4: 摄像头 */
-    lv_obj_t *icon4 = lv_btn_create(main_obj);
+    lv_obj_t *icon4 = lv_btn_create(s_tile[0]);
     lv_obj_add_style(icon4, &s_btn_style, 0);
     lv_obj_set_style_bg_color(icon4, lv_color_hex(0xd8b010), 0);
-    lv_obj_set_pos(icon4, 15, 147);
+    lv_obj_set_pos(icon4, 15, 109);
     lv_obj_add_event_cb(icon4, view_camera_show, LV_EVENT_CLICKED, NULL);
     lv_obj_t *img4 = lv_img_create(icon4);
     LV_IMG_DECLARE(img_camera_icon);
@@ -174,10 +217,10 @@ void view_main_show(void)
     lv_obj_align(img4, LV_ALIGN_CENTER, 0, 0);
 
     /* 图标5: WiFi */
-    lv_obj_t *icon5 = lv_btn_create(main_obj);
+    lv_obj_t *icon5 = lv_btn_create(s_tile[0]);
     lv_obj_add_style(icon5, &s_btn_style, 0);
     lv_obj_set_style_bg_color(icon5, lv_color_hex(0xcd5c5c), 0);
-    lv_obj_set_pos(icon5, 120, 147);
+    lv_obj_set_pos(icon5, 120, 109);
     lv_obj_add_event_cb(icon5, view_wifi_show, LV_EVENT_CLICKED, NULL);
     lv_obj_t *img5 = lv_img_create(icon5);
     LV_IMG_DECLARE(img_wifiset_icon);
@@ -185,15 +228,42 @@ void view_main_show(void)
     lv_obj_align(img5, LV_ALIGN_CENTER, 0, 0);
 
     /* 图标6: 蓝牙 */
-    lv_obj_t *icon6 = lv_btn_create(main_obj);
+    lv_obj_t *icon6 = lv_btn_create(s_tile[0]);
     lv_obj_add_style(icon6, &s_btn_style, 0);
     lv_obj_set_style_bg_color(icon6, lv_color_hex(0xb87fa8), 0);
-    lv_obj_set_pos(icon6, 225, 147);
+    lv_obj_set_pos(icon6, 225, 109);
     lv_obj_add_event_cb(icon6, view_bluetooth_show, LV_EVENT_CLICKED, NULL);
     lv_obj_t *img6 = lv_img_create(icon6);
     LV_IMG_DECLARE(img_btset_icon);
     lv_img_set_src(img6, &img_btset_icon);
     lv_obj_align(img6, LV_ALIGN_CENTER, 0, 0);
+
+    /* ---- 第 1 页：新增应用图标 ---- */
+
+    /* 图标7: 小说阅读器（当前为占位文本，后续可替换为 img_novel_icon 图片） */
+    /* TODO: 待小说功能实现后，将文字占位替换为 LV_IMG_DECLARE(img_novel_icon) */
+    lv_obj_t *icon7 = lv_btn_create(s_tile[1]);
+    lv_obj_add_style(icon7, &s_btn_style, 0);
+    lv_obj_set_style_bg_color(icon7, lv_color_hex(0x7B68EE), 0);
+    lv_obj_set_pos(icon7, 15, 12);
+    lv_obj_add_event_cb(icon7, view_novel_show, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbl7 = lv_label_create(icon7);
+    lv_obj_set_style_text_font(lbl7, &font_alipuhui20, 0);
+    lv_label_set_text(lbl7, "小说");
+    lv_obj_align(lbl7, LV_ALIGN_CENTER, 0, 0);
+
+    /* ---- 页面指示点（居中，位于 tileview 下方底部）---- */
+    /* 2 个 8×8 圆点，间距 6 px，整体水平居中于 320 px 宽屏幕 */
+    for (int i = 0; i < 2; i++) {
+        s_dot[i] = lv_obj_create(main_obj);
+        lv_obj_set_size(s_dot[i], 8, 8);
+        lv_obj_set_style_radius(s_dot[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(s_dot[i], 0, 0);
+        lv_obj_set_style_bg_opa(s_dot[i], LV_OPA_COVER, 0);
+        lv_obj_set_pos(s_dot[i], 149 + i * 14, 232);
+        lv_obj_set_style_bg_color(s_dot[i],
+            (i == 0) ? lv_color_hex(0xffffff) : lv_color_hex(0x888888), 0);
+    }
 
     lvgl_port_unlock();
 }
@@ -208,6 +278,7 @@ void ai_open_icon3(void) { view_sdcard_show(NULL);    }
 void ai_open_icon4(void) { view_camera_show(NULL);    }
 void ai_open_icon5(void) { view_wifi_show(NULL);      }
 void ai_open_icon6(void) { view_bluetooth_show(NULL); }
+void ai_open_icon7(void) { view_novel_show(NULL);     }
 
 void ai_tuichu(void)
 {

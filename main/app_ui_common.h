@@ -22,3 +22,4 @@ void view_sdcard_show(lv_event_t *e);
 void view_camera_show(lv_event_t *e);
 void view_wifi_show(lv_event_t *e);
 void view_bluetooth_show(lv_event_t *e);
+void view_novel_show(lv_event_t *e);

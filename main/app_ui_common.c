@@ -12,7 +12,8 @@ lv_obj_t *lckfb_logo;
  * 当某功能宏为 0 时，点击图标将显示带"返回"按钮的空白页面
  * ================================================================ */
 #if !FEATURE_ATTITUDE_EN || !FEATURE_MUSIC_EN || !FEATURE_SDCARD_EN || \
-    !FEATURE_CAMERA_EN  || !FEATURE_WIFI_EN   || !FEATURE_BLUETOOTH_EN
+    !FEATURE_CAMERA_EN  || !FEATURE_WIFI_EN   || !FEATURE_BLUETOOTH_EN || \
+    !FEATURE_NOVEL_EN
 
 static void _disabled_back_cb(lv_event_t *e)
 {
@@ -86,4 +87,9 @@ void wifi_ctrl_set_sntp_cb(void (*cb)(struct tm *ti))    { (void)cb; }
 /* 蓝牙控制器 */
 #if !FEATURE_BLUETOOTH_EN
 void view_bluetooth_show(lv_event_t *e)  { _show_disabled_page(6); }
+#endif
+
+/* 小说阅读器 */
+#if !FEATURE_NOVEL_EN
+void view_novel_show(lv_event_t *e)      { _show_disabled_page(7); }
 #endif

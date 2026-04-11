@@ -59,8 +59,14 @@ static void s_build_lut(void)
 {
     /* LUT[0]   : 背景色 #051020 (极深山莽蓝) */
     /* LUT[1-255]: 统一水色 #29B6F6 (亮蓝，方便观察粒子轨迹) */
-    uint16_t bg = 0x067f;
-    uint16_t wc = 0x177d;
+    uint16_t bg = (uint16_t)(((0x00a6ff & 0xF80000) >> 16) |
+                             ((0x00a6ff & 0xFC00) >> 13) |
+                             ((0x00a6ff & 0x1C00) << 3) |
+                             ((0x00a6ff & 0xF8) << 5));
+    uint16_t wc = (uint16_t)(((0x00ebff & 0xF80000) >> 16) |
+                             ((0x00ebff & 0xFC00) >> 13) |
+                             ((0x00ebff & 0x1C00) << 3) |
+                             ((0x00ebff & 0xF8) << 5));
     s_lut[0] = bg;
     for (int i = 1; i < 256; i++) s_lut[i] = wc;
 }
@@ -78,10 +84,6 @@ static void s_debug_label_timer_cb(lv_timer_t *t)
         "AX:%+.1f AY:%+.1f AZ:%+.1f\ngx:%+.2f gy:%+.2f",
         (double)s_dbg_ax, (double)s_dbg_ay, (double)s_dbg_az,
         (double)s_dbg_gx, (double)s_dbg_gy);
-    //     snprintf(buf, sizeof(buf),
-    //     "AX:%+.1f AY:%+.1f AZ:%+.1f",
-    //     (double)s_dbg_ax, (double)s_dbg_ay, (double)s_dbg_az);
-    // printf("%s\n",buf);
     lv_label_set_text(s_acce_label, buf);
 }
 
