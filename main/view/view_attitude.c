@@ -20,19 +20,16 @@ static const char *TAG = "view_fluid";
 /* ------------------------------------------------------------------ */
 /* 模拟参数                                                             */
 /* ------------------------------------------------------------------ */
-/* SIM_W / SIM_H / DENSITY_BUF_SIZE 以 #define 保留，供 C 栈数组声明使用 */
-#define SIM_W            80    /**< 模拟网格列数 */
+#define SIM_W            80    /**< 模拟网格列数（仍供 flip_create 使用） */
 #define SIM_H            60    /**< 模拟网格行数 */
-#define DENSITY_BUF_SIZE (SIM_W * SIM_H)   /**< 密度缓冲区元素数 */
 
-static const int32_t CELL_PX   = 4;     /**< 每格映射到屏幕的像素边长 */
 static const int32_t SCREEN_W  = 320;   /**< 屏幕宽（像素） */
 static const int32_t SCREEN_H  = 240;   /**< 屏幕高（像素） */
 static const int32_t SIM_FPS   = 25;    /**< 目标帧率 */
 static const int32_t FRAME_MS  = 1000 / 25; /**< 每帧时间（ms）*/
 
-/** 调试用：限制活跃粒子数量。减小=提速，增大=流体量感更强 */
-static const int32_t FLUID_MAX_PARTICLES = 100;
+/** 活跃粒子上限：250 粒子 + VIS_R=5 时底部堆积约占1/3屏幕 */
+static const int32_t FLUID_MAX_PARTICLES = 250;
 /* ------------------------------------------------------------------ */
 static lv_obj_t      *s_root_obj    = NULL;  /* 全屏根容器 */
 static lv_obj_t      *s_img_obj     = NULL;  /* image widget */
@@ -62,12 +59,8 @@ static void s_build_lut(void)
 {
     /* LUT[0]   : 背景色 #051020 (极深山莽蓝) */
     /* LUT[1-255]: 统一水色 #29B6F6 (亮蓝，方便观察粒子轨迹) */
-    uint16_t bg = ((uint16_t)(0x05u & 0xF8u) << 8u)
-                | ((uint16_t)(0x10u & 0xFCu) << 3u)
-                | (uint16_t)(0x20u >> 3u);
-    uint16_t wc = ((uint16_t)(0x29u & 0xF8u) << 8u)
-                | ((uint16_t)(0xB6u & 0xFCu) << 3u)
-                | (uint16_t)(0xF6u >> 3u);
+    uint16_t bg = 0x067f;
+    uint16_t wc = 0x177d;
     s_lut[0] = bg;
     for (int i = 1; i < 256; i++) s_lut[i] = wc;
 }
@@ -93,24 +86,39 @@ static void s_debug_label_timer_cb(lv_timer_t *t)
 }
 
 /* ------------------------------------------------------------------ */
-/* 密度 → RGB565 帧缓冲渲染（4×4 像素块放大）                         */
+/* 粒子位置缓冲（任务栈内，仅需 2×100×4 = 800 B）                        */
 /* ------------------------------------------------------------------ */
-static void s_render(const float *density)
-{
-    /* LED_VAL_MAX_F = 20（与 flip.cpp 内部一致） */
-    for (int cx = 0; cx < SIM_W; cx++) {
-        for (int cy = 0; cy < SIM_H; cy++) {
-            float d = density[cx * SIM_H + cy];
-            if (d < 0.0f) d = 0.0f;
-            if (d > 20.0f) d = 20.0f;
-            uint8_t lut_idx = (uint8_t)(d * (255.0f / 20.0f));
-            uint16_t px = s_lut[lut_idx];
 
-            int base_x = cx * CELL_PX;
-            int base_y = cy * CELL_PX;
-            for (int dy = 0; dy < CELL_PX; dy++) {
-                uint16_t *row = s_rgb565_buf + (base_y + dy) * SCREEN_W + base_x;
-                row[0] = px; row[1] = px; row[2] = px; row[3] = px;
+/** 屏幕显示半径（像素），配合 r=1.2h 的物理间距 9.5px：225粒子底部堆积约覆盖 80px */
+static const int32_t VIS_R = 7;
+
+/* ------------------------------------------------------------------ */
+/* 粒子圆形渲染：先初始化背景，再绘制每个圆形小球                */
+/* ------------------------------------------------------------------ */
+static void s_render_particles(const float *px, const float *py, int32_t np)
+{
+    /* 1. 全屏刷背景 */
+    uint16_t bg = s_lut[0];
+    uint16_t wc = s_lut[1];   /* 水色 #29B6F6 */
+    int32_t total = SCREEN_W * SCREEN_H;
+    for (int32_t i = 0; i < total; i++) {
+        s_rgb565_buf[i] = bg;
+    }
+
+    /* 2. 每个粒子绘制填充圆 */
+    int32_t r2 = VIS_R * VIS_R;
+    for (int32_t i = 0; i < np; i++) {
+        int32_t sx = (int32_t)(px[i] * (float)SCREEN_W);
+        int32_t sy = (int32_t)(py[i] * (float)SCREEN_H);
+        for (int32_t dy = -VIS_R; dy <= VIS_R; dy++) {
+            int32_t y = sy + dy;
+            if (y < 0 || y >= SCREEN_H) continue;
+            int32_t dy2 = dy * dy;
+            for (int32_t dx = -VIS_R; dx <= VIS_R; dx++) {
+                if (dx * dx + dy2 > r2) continue;
+                int32_t x = sx + dx;
+                if (x < 0 || x >= SCREEN_W) continue;
+                s_rgb565_buf[y * SCREEN_W + x] = wc;
             }
         }
     }
@@ -139,7 +147,8 @@ static void task_fluid_sim(void *arg)
     flip_trim_particles(f, FLUID_MAX_PARTICLES);
 
     {
-        float density_buf[DENSITY_BUF_SIZE];
+        float px_buf[FLUID_MAX_PARTICLES];  /* 粒子归一化 x 坐标 */
+        float py_buf[FLUID_MAX_PARTICLES];  /* 粒子归一化 y 坐标 */
         const float dt = 1.0f / (float)SIM_FPS;
         TickType_t last_wake = xTaskGetTickCount();
 
@@ -155,13 +164,12 @@ static void task_fluid_sim(void *arg)
             s_dbg_gx = grav.gy;
             s_dbg_gy = grav.gx;
 
-
             /* 推进一帧 */
             flip_step(f, dt, grav.gy, grav.gx);
-            flip_get_led_grid(f, density_buf, SIM_W, SIM_H);
 
-            /* 渲染到 PSRAM 帧缓冲（无需持有 LVGL 锁） */
-            s_render(density_buf);
+            /* 获取粒子归一化坐标并渲染为圆形小球（无需持有 LVGL 锁） */
+            int32_t np = flip_get_particles(f, px_buf, py_buf, FLUID_MAX_PARTICLES);
+            s_render_particles(px_buf, py_buf, np);
 
             /* 通知 LVGL 重绘 */
             if (!s_stop_flag) {
@@ -269,7 +277,7 @@ static void s_on_att_event(attitude_evt_t evt, void *param)
         /* 启动模拟任务 */
         BaseType_t ok = xTaskCreatePinnedToCore(
             task_fluid_sim, "fluid_sim",
-            24 * 1024,   /* 栈：density_buf(19KB) + 其余余量 */
+            8 * 1024,    /* 栎：px_buf+py_buf(共 800B) + 其余余量，流体算法在 PSRAM */
             NULL, 5, &s_fluid_task, 1);
         if (ok != pdPASS) {
             ESP_LOGE(TAG, "xTaskCreate failed");

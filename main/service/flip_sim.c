@@ -93,6 +93,10 @@ struct FlipFluid {
     int push_iters;
     int pressure_iters;
     float flip_ratio;
+
+    /* 容器实际物理尺寸（与 flip_create 参数一致，经过方格对齐调整），供坐标归一化使用 */
+    float sim_w;
+    float sim_h;
 };
 
 static float rand01(void) {
@@ -555,7 +559,7 @@ FlipFluid* flip_create(float sim_w, float sim_h, int32_t visible_w, int32_t visi
     float rel_water_h = fill_ratio;
     float rel_water_w = 0.8f;
 
-    float r = 0.35f * h;
+    float r = 1.2f * h;   /* 物理碰撞半径：1.2×h → 屏幕间距 ~9.5px，225粒子底部堆积高度约 80px */
     float dx = 2.0f * r;
     float dy = (sqrtf(3.0f) / 2.0f) * dx;
 
@@ -592,6 +596,8 @@ FlipFluid* flip_create(float sim_w, float sim_h, int32_t visible_w, int32_t visi
     f->push_iters = 1;
     f->pressure_iters = 12;
     f->flip_ratio = 0.9f;
+    f->sim_w = tank_w;
+    f->sim_h = tank_h;
 
     if (!alloc_floats(&f->u, f->f_num_cells) ||
         !alloc_floats(&f->v, f->f_num_cells) ||
@@ -768,6 +774,21 @@ void flip_trim_particles(FlipFluid* f, int32_t max_count) {
     if (!f || max_count < 1) return;
     if (f->num_particles > max_count) f->num_particles = max_count;
     if (f->base_particles > max_count) f->base_particles = max_count;
+}
+
+int32_t flip_get_particles(const FlipFluid* f,
+                           float* out_x, float* out_y,
+                           int32_t max_count)
+{
+    if (!f || !out_x || !out_y || max_count <= 0) return 0;
+    int32_t n = (f->num_particles < max_count) ? f->num_particles : max_count;
+    float inv_w = 1.0f / f->sim_w;
+    float inv_h = 1.0f / f->sim_h;
+    for (int32_t i = 0; i < n; i++) {
+        out_x[i] = f->particle_pos[2 * i + 0] * inv_w;
+        out_y[i] = f->particle_pos[2 * i + 1] * inv_h;
+    }
+    return n;
 }
 
 void flip_get_led_grid(const FlipFluid* f, float* out_grid, int32_t visible_w, int32_t visible_h) {

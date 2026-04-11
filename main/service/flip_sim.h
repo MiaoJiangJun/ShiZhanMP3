@@ -82,6 +82,20 @@ void flip_set_solver_quality(FlipFluid *f, int32_t push_iters,
  */
 void flip_trim_particles(FlipFluid *f, int32_t max_count);
 
+/**
+ * @brief 获取当前活跃粒子的归一化坐标（View 层用于直接渲染粒子球形）。
+ *        坐标已归一化到 [0, 1]，x=0 为容器左边界，y=0 为顶边界。
+ *        该函数仅读取粒子位置数组，不做任何物理计算，调用开销极低。
+ * @param f          模拟器句柄
+ * @param out_x      调用方提供的 x 坐标数组，大小须 >= max_count
+ * @param out_y      调用方提供的 y 坐标数组，大小须 >= max_count
+ * @param max_count  out_x / out_y 容量上限
+ * @return 实际写入的粒子数（<= min(num_particles, max_count)）
+ */
+int32_t flip_get_particles(const FlipFluid *f,
+                           float *out_x, float *out_y,
+                           int32_t max_count);
+
 #ifdef __cplusplus
 }
 #endif
