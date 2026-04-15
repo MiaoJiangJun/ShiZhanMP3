@@ -171,3 +171,23 @@ void camera_ctrl_vid_set_volume(uint8_t volume);
  * @brief 获取当前视频播放音量
  */
 uint8_t camera_ctrl_vid_get_volume(void);
+
+/* ================================================================
+ *  人脸识别 API
+ * ================================================================ */
+
+/**
+ * @brief 运行时开启或关闭人脸识别叠加框。
+ *
+ * 开启时：预览帧在复制到 s_preview_buf 后执行 AI 推理，
+ *         识别框原地绘制在预览缓冲区上，拍照/录制路径不受影响。
+ * 关闭时：跳过 AI 推理，下一帧立即显示无标注的干净画面（无残影）。
+ *
+ * @param[in] enable true = 开启，false = 关闭
+ */
+void camera_ctrl_face_detect_enable(bool enable);
+
+/**
+ * @brief 返回人脸识别当前是否已开启。
+ */
+bool camera_ctrl_face_detect_is_enabled(void);

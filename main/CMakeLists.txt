@@ -68,6 +68,7 @@ endif()
 if(FEATURE_CAMERA)
     list(APPEND APP_SRCS
         "ctrl/camera_ctrl.c"
+        "ctrl/face_detect_service.cpp"
         "view/view_camera.c"
     )
     list(APPEND FEATURE_DEFS "FEATURE_CAMERA_EN=1")

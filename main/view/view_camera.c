@@ -49,12 +49,13 @@ static lv_img_dsc_t s_preview_dsc;
 static uint8_t     *s_preview_buf  = NULL;  /**< PSRAM 预览缓冲（ctrl 使用）*/
 
 /* 控件 */
-static lv_obj_t *s_lbl_rec_status = NULL;  /**< REC 计时标签（右上角）*/
-static lv_obj_t *s_lbl_cam_status = NULL;  /**< 拍照结果提示（快门上方）*/
-static lv_obj_t *s_btn_record     = NULL;  /**< 录制按钮 */
-static lv_obj_t *s_lbl_rec_icon   = NULL;  /**< 录制按钮图标 */
-static lv_obj_t *s_btn_shutter    = NULL;  /**< 快门按钮 */
-static lv_obj_t *s_album_obj      = NULL;  /**< 相册弹出层（可选）*/
+static lv_obj_t *s_lbl_rec_status    = NULL;  /**< REC 计时标签（右上角）*/
+static lv_obj_t *s_lbl_cam_status    = NULL;  /**< 拍照结果提示（快门上方）*/
+static lv_obj_t *s_btn_record        = NULL;  /**< 录制按钮 */
+static lv_obj_t *s_lbl_rec_icon      = NULL;  /**< 录制按钮图标 */
+static lv_obj_t *s_btn_shutter       = NULL;  /**< 快门按钮 */
+static lv_obj_t *s_album_obj         = NULL;  /**< 相册弹出层（可选）*/
+static lv_obj_t *s_btn_face_detect   = NULL;  /**< 人脸识别开关按钮 */
 
 /* 照片查看器 */
 static lv_obj_t    *s_photo_viewer    = NULL;  /**< 照片查看器容器 */
@@ -174,13 +175,14 @@ static void _btn_camback_cb(lv_event_t *e)
      * 而此处执行时已在 LVGL 上下文中（持有锁），所以清零操作是线程安全的。
      * 回调函数对每个指针都有 NULL 判断，清零后不会再访问已释放的 LVGL 对象。
      */
-    s_img_preview      = NULL;
-    s_lbl_rec_status   = NULL;
-    s_lbl_rec_icon     = NULL;
-    s_btn_record       = NULL;
-    s_btn_shutter      = NULL;
-    s_lbl_cam_status   = NULL;
-    s_cam_status_timer = NULL;
+    s_img_preview        = NULL;
+    s_lbl_rec_status     = NULL;
+    s_lbl_rec_icon       = NULL;
+    s_btn_record         = NULL;
+    s_btn_shutter        = NULL;
+    s_lbl_cam_status     = NULL;
+    s_cam_status_timer   = NULL;
+    s_btn_face_detect    = NULL;
 
     if (s_root_obj != NULL) {
         lv_obj_del(s_root_obj);
@@ -188,6 +190,32 @@ static void _btn_camback_cb(lv_event_t *e)
     }
     icon_in_obj = NULL;
     icon_flag   = 0;
+}
+
+/**
+ * @brief 更新人脸识别开关按钮的外观（颜色 + 图标）
+ */
+static void _update_face_detect_btn(bool enabled)
+{
+    if (s_btn_face_detect == NULL) { return; }
+    lv_obj_set_style_bg_color(s_btn_face_detect,
+        enabled ? lv_color_hex(0x4caf50) : lv_color_hex(0x888888), LV_PART_MAIN);
+    lv_obj_t *icon = lv_obj_get_child(s_btn_face_detect, 0);
+    if (icon != NULL) {
+        lv_label_set_text(icon,
+            enabled ? LV_SYMBOL_EYE_OPEN : LV_SYMBOL_EYE_CLOSE);
+    }
+}
+
+/**
+ * @brief 人脸识别开关按钮回调
+ */
+static void _btn_face_detect_cb(lv_event_t *e)
+{
+    (void)e;
+    bool cur = camera_ctrl_face_detect_is_enabled();
+    camera_ctrl_face_detect_enable(!cur);
+    _update_face_detect_btn(!cur);
 }
 
 /* ---- 相册相关回调 ---- */
@@ -892,6 +920,24 @@ void view_camera_show(lv_event_t *e)
     lv_obj_set_style_pad_all(s_lbl_cam_status, 4, 0);
     lv_obj_set_style_radius(s_lbl_cam_status, 4, 0);
     lv_obj_align(s_lbl_cam_status, LV_ALIGN_BOTTOM_RIGHT, -10, -78);
+
+    /* ---- 人脸识别开关按钮（左上角）---- */
+    s_btn_face_detect = lv_btn_create(s_root_obj);
+    lv_obj_align(s_btn_face_detect, LV_ALIGN_TOP_RIGHT, -4, 38);
+    lv_obj_set_size(s_btn_face_detect, 40, 30);
+    lv_obj_set_style_radius(s_btn_face_detect, 4, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_btn_face_detect, lv_color_hex(0x888888), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_btn_face_detect, LV_OPA_80, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_btn_face_detect, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(s_btn_face_detect, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_btn_face_detect, 0, LV_PART_MAIN);
+    lv_obj_add_event_cb(s_btn_face_detect, _btn_face_detect_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl_face = lv_label_create(s_btn_face_detect);
+    lv_label_set_text(lbl_face, LV_SYMBOL_EYE_CLOSE);
+    lv_obj_set_style_text_font(lbl_face, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(lbl_face, lv_color_hex(0xffffff), 0);
+    lv_obj_align(lbl_face, LV_ALIGN_CENTER, 0, 0);
 
     /* 启动预览任务 */
     camera_ctrl_preview_start(s_preview_buf);

@@ -880,3 +880,501 @@ Step 9  编译验证，烧录测试，重点验证翻页边界精度与视觉流
 
 ---
 
+# 人脸识别叠加框移植计划（camera_ctrl + view_camera 预览层）
+
+> 本文档描述将 `13-human_face_detection` 案例中的人脸识别功能移植到相机 App 的设计方案。
+> **核心需求**：仅在实时预览画面上绘制人脸识别框与关键点，拍照和录制的输出文件中**不包含**任何标注。
+> 所有实现须符合 CODING_STANDARD.md 编码规范与 README.md 中的前后端分离架构。
+
+---
+
+## 零、核心约束
+
+| 约束 | 值 | 说明 |
+|------|-----|------|
+| 屏幕分辨率 | 320 × 240 px | RGB565 格式 |
+| AI 库 | `esp-dl`（本地 components，已含 `libhuman_face_detect.a`） | 提供 `HumanFaceDetectMSR01` / `HumanFaceDetectMNP01` |
+| 绘图工具 | `draw_detection_result()`（来自 `who_ai_utils`） | 在 RGB565 帧上绘制矩形框和关键点，原地修改 |
+| 目标帧率 | 预览 ≥ 10 fps，AI 检测 ≥ 5 fps | AI 任务与预览任务解耦，互不阻塞 |
+| 标注隔离 | 拍照/录制使用**原始帧**（来自相机直出），预览显示**标注帧**（AI处理后复制） | 拍照/录制零污染 |
+| 开关控制 | 支持运行时开启/关闭人脸识别 | View 层提供 UI 开关按钮 |
+| 架构约束 | C 源文件（`camera_ctrl.c`）不可使用 C++ | AI 检测封装到独立 `.cpp` 文件 |
+
+---
+
+## 一、整体架构（遵循 README 四层模型）
+
+```
+view/view_camera.c
+    ├── 开关按钮 [人脸识别]
+    ├── 调用 camera_ctrl_face_detect_enable(bool)
+    └── 预览回调收到 CAMERA_EVT_PREVIEW_FRAME → 刷新 lv_img（已含标注）
+
+ctrl/camera_ctrl.c（扩展）
+    ├── _task_process_camera：获取相机帧
+    │     ├── 原始帧 → 拍照/录制（不含标注）
+    │     ├── 复制帧 → face_detect_service 处理（标注绘制）
+    │     └── 标注帧 → s_preview_buf → CAMERA_EVT_PREVIEW_FRAME
+
+ctrl/face_detect_service.cpp（新增）
+    ├── C 接口封装（extern "C"）
+    ├── HumanFaceDetectMSR01 / HumanFaceDetectMNP01 实例
+    └── draw_detection_result() 原地标注
+```
+
+**核心原则**：
+- `camera_ctrl.c` 保持纯 C，通过 `extern "C"` 调用 `face_detect_service` 的 C 接口
+- 原始相机帧（`frame->buf`）仅用于拍照/录制流程，AI 检测在预览缓冲区的**副本**上进行
+- `face_detect_service` 中**禁止**出现任何 LVGL API
+
+---
+
+## 二、AI 检测帧流水线设计（关键）
+
+### 2.1 标注隔离原理
+
+```
+esp_camera_fb_get() → frame->buf（原始 RGB565）
+         │
+         ├──[拍照路径]── frame2jpg(frame) → 保存 JPEG（无标注）
+         │
+         ├──[录制路径]── memcpy(rec_buf, frame->buf) → 写 AVI（无标注）
+         │
+         └──[预览路径]── memcpy(s_preview_buf, frame->buf)    ← 复制原始帧
+                                  │
+                                  └─[AI开启]── face_detect_run(s_preview_buf)
+                                                    │ 原地绘制框（仅修改 s_preview_buf）
+                                                    ▼
+                                              CAMERA_EVT_PREVIEW_FRAME（含标注）
+```
+
+**关键保证**：`frame->buf`（相机原始缓冲）在整个流程中**从未被 AI 代码接触**；`s_preview_buf` 是预览专用缓冲区，原始数据由 `memcpy` 复制进来，AI 在其上绘制标注，不影响拍照/录制路径。
+
+### 2.2 同步 vs 异步 AI 执行
+
+由于 ESP32-S3 算力限制，`HumanFaceDetectMSR01 + MNP01` 双阶段推理约需 **100~200ms**，在预览任务（同步调用）中会导致帧率下降。
+
+**方案：每 N 帧触发一次 AI，其余帧复用上次结果**
+
+```c
+/* 在 _task_process_camera 中，每 AI_SKIP_FRAMES 帧执行一次检测 */
+#define AI_SKIP_FRAMES  3   /* 跳帧：每 3 帧检测一次，约 5~8 fps AI 帧率 */
+
+static uint32_t s_ai_frame_counter = 0;
+
+/* -- 预览帧刷新（步骤④）-- */
+memcpy(s_preview_buf, frame->buf, FRAME_BUF_SIZE);
+
+if (s_face_detect_enabled) {
+    s_ai_frame_counter++;
+    if (s_ai_frame_counter >= AI_SKIP_FRAMES) {
+        s_ai_frame_counter = 0;
+        face_detect_run(s_preview_buf, CAMERA_PREVIEW_W, CAMERA_PREVIEW_H);
+    }
+    /* 非检测帧：s_preview_buf 当前帧无标注，上一次框已不在 → 无残影 */
+}
+/* 刷新预览（每帧都刷） */
+lvgl_port_lock(0);
+s_event_cb(CAMERA_EVT_PREVIEW_FRAME, s_preview_buf);
+lvgl_port_unlock();
+```
+
+> **说明**：每帧都重新 `memcpy` 原始数据到 `s_preview_buf`，因此非检测帧不会有残留的旧框；检测帧在 `memcpy` 之后立即调用 AI 并原地标注，同一帧刷新到屏幕。此方案无需双缓冲，内存占用不增加。
+
+### 2.3 任务运行上下文
+
+AI 推理在 `_task_process_camera`（Core 1，优先级 5）**同步调用**。每次检测约 100~200ms，因此跳帧后预览帧率约为：
+
+- 检测帧间隔 = `AI_SKIP_FRAMES × frame_interval ≈ 3 × 33ms = 100ms`（30fps 相机）
+- 整体预览帧率仍然正常（每帧都刷新 LVGL，AI 检测帧稍慢）
+- 实际帧率取决于 AI 耗时，可通过调大 `AI_SKIP_FRAMES` 提升流畅度
+
+---
+
+## 三、face_detect_service 封装（新增文件）
+
+### 3.1 头文件（`ctrl/face_detect_service.h`，纯 C 接口）
+
+```c
+/**
+ * @file face_detect_service.h
+ * @brief 人脸检测服务 C 接口（内部由 C++ 实现，对外暴露纯 C API）
+ */
+#pragma once
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief 初始化人脸检测器（创建 MSR01 + MNP01 实例）。
+ *        须在使用前调用一次，可反复调用（幂等）。
+ */
+void face_detect_init(void);
+
+/**
+ * @brief 释放人脸检测器资源。
+ */
+void face_detect_deinit(void);
+
+/**
+ * @brief 对 RGB565 帧执行人脸检测，并在帧上**原地**绘制矩形框和关键点。
+ *
+ * @param[in,out] rgb565_buf  RGB565 像素缓冲区（待检测并标注）
+ * @param[in]     width       图像宽度（像素）
+ * @param[in]     height      图像高度（像素）
+ * @return 检测到的人脸数量（0 = 无人脸）
+ */
+int32_t face_detect_run(uint16_t *rgb565_buf, int32_t width, int32_t height);
+
+#ifdef __cplusplus
+}
+#endif
+```
+
+### 3.2 实现文件（`ctrl/face_detect_service.cpp`）
+
+```cpp
+/**
+ * @file face_detect_service.cpp
+ * @brief 人脸检测服务实现（C++ 封装 esp-dl，对外暴露 C 接口）
+ */
+#include "face_detect_service.h"
+#include "human_face_detect_msr01.hpp"
+#include "human_face_detect_mnp01.hpp"
+#include "dl_image.hpp"
+#include "esp_log.h"
+#include <list>
+
+static const char *TAG = "face_detect";
+
+/* 两阶段检测器（静态全局，避免反复构造析构开销） */
+static HumanFaceDetectMSR01 *s_detector1 = nullptr;
+static HumanFaceDetectMNP01 *s_detector2 = nullptr;
+static bool                   s_inited   = false;
+
+extern "C" void face_detect_init(void)
+{
+    if (s_inited) { return; }
+    s_detector1 = new HumanFaceDetectMSR01(0.3F, 0.3F, 10, 0.3F);
+    s_detector2 = new HumanFaceDetectMNP01(0.4F, 0.3F, 10);
+    s_inited = true;
+    ESP_LOGI(TAG, "face detect initialized");
+}
+
+extern "C" void face_detect_deinit(void)
+{
+    if (!s_inited) { return; }
+    delete s_detector1; s_detector1 = nullptr;
+    delete s_detector2; s_detector2 = nullptr;
+    s_inited = false;
+    ESP_LOGI(TAG, "face detect deinitialized");
+}
+
+extern "C" int32_t face_detect_run(uint16_t *rgb565_buf, int32_t width, int32_t height)
+{
+    if (!s_inited || s_detector1 == nullptr || s_detector2 == nullptr) {
+        return 0;
+    }
+    std::list<dl::detect::result_t> &candidates =
+        s_detector1->infer(rgb565_buf, {height, width, 3});
+    std::list<dl::detect::result_t> &results =
+        s_detector2->infer(rgb565_buf, {height, width, 3}, candidates);
+
+    if (!results.empty()) {
+        /* 原地绘制：矩形框 + 关键点，仅修改预览缓冲区 */
+        for (auto &r : results) {
+            dl::image::draw_hollow_rectangle(
+                rgb565_buf, height, width,
+                DL_MAX(r.box[0], 0), DL_MAX(r.box[1], 0),
+                DL_MAX(r.box[2], 0), DL_MAX(r.box[3], 0),
+                0b1110000000000111);  /* 绿色框 */
+            if (r.keypoint.size() == 10) {
+                dl::image::draw_point(rgb565_buf, height, width,
+                    DL_MAX(r.keypoint[0], 0), DL_MAX(r.keypoint[1], 0), 4,
+                    0b0000000011111000);  /* 左眼：蓝 */
+                dl::image::draw_point(rgb565_buf, height, width,
+                    DL_MAX(r.keypoint[6], 0), DL_MAX(r.keypoint[7], 0), 4,
+                    0b0001111100000000);  /* 右眼：红 */
+                dl::image::draw_point(rgb565_buf, height, width,
+                    DL_MAX(r.keypoint[4], 0), DL_MAX(r.keypoint[5], 0), 4,
+                    0b1110000000000111);  /* 鼻：绿 */
+            }
+        }
+        ESP_LOGD(TAG, "detected %d face(s)", (int)results.size());
+    }
+    return (int32_t)results.size();
+}
+```
+
+---
+
+## 四、camera_ctrl.c 扩展（纯 C 修改）
+
+### 4.1 新增 API 声明（`ctrl/camera_ctrl.h`）
+
+```c
+/**
+ * @brief 运行时开启或关闭人脸识别叠加框。
+ *
+ * @param[in] enable true = 开启人脸识别（预览帧含标注），
+ *                   false = 关闭（纯预览，标注消失）
+ * @note 切换状态立即生效，无需停止/重启预览。
+ *       关闭时不调用 face_detect_deinit()，检测器保持热备状态，再次启用无延迟。
+ */
+void camera_ctrl_face_detect_enable(bool enable);
+
+/**
+ * @brief 返回人脸识别当前是否已开启。
+ */
+bool camera_ctrl_face_detect_is_enabled(void);
+```
+
+### 4.2 camera_ctrl.c 内部变更
+
+**新增静态变量**：
+```c
+static volatile bool s_face_detect_enabled = false; /**< 人脸识别开关 */
+static uint32_t      s_ai_frame_counter    = 0;      /**< AI 跳帧计数器 */
+```
+
+**`camera_ctrl_init()` 中新增**：
+```c
+/* 初始化人脸检测服务（此时仅分配检测器对象，不执行推理） */
+face_detect_init();
+```
+
+**`camera_ctrl_deinit()` / 预览任务退出时新增**（在任务退出清理段）：
+```c
+face_detect_deinit();
+```
+
+**`_task_process_camera` 预览帧刷新段（步骤④）修改**：
+
+```c
+/* ④ 预览帧刷新 */
+if (s_preview_buf != NULL) {
+    memcpy(s_preview_buf, frame->buf,
+           (size_t)(CAMERA_PREVIEW_W * CAMERA_PREVIEW_H * 2));
+    esp_camera_fb_return(frame);
+
+    /* 人脸识别叠加（仅修改 s_preview_buf，不影响拍照/录制路径） */
+    if (s_face_detect_enabled) {
+        s_ai_frame_counter++;
+        if (s_ai_frame_counter >= AI_SKIP_FRAMES) {
+            s_ai_frame_counter = 0;
+            face_detect_run((uint16_t *)s_preview_buf,
+                            CAMERA_PREVIEW_W, CAMERA_PREVIEW_H);
+        }
+    }
+
+    if (s_event_cb != NULL) {
+        lvgl_port_lock(0);
+        s_img_camera_dsc.data = s_preview_buf;
+        s_event_cb(CAMERA_EVT_PREVIEW_FRAME, s_preview_buf);
+        lvgl_port_unlock();
+    }
+} else {
+    esp_camera_fb_return(frame);
+}
+```
+
+**`camera_ctrl_face_detect_enable()` 实现**：
+```c
+void camera_ctrl_face_detect_enable(bool enable)
+{
+    s_face_detect_enabled  = enable;
+    s_ai_frame_counter     = 0;  /* 重置计数器：开启后立即检测第一帧 */
+    ESP_LOGI(TAG, "face detect %s", enable ? "ON" : "OFF");
+}
+
+bool camera_ctrl_face_detect_is_enabled(void)
+{
+    return s_face_detect_enabled;
+}
+```
+
+---
+
+## 五、view_camera.c 扩展（UI 开关按钮）
+
+### 5.1 UI 布局变化
+
+在预览界面右上角（或快门按钮旁）新增一个小图标按钮，用于切换人脸识别开关：
+
+```
++----------------------------------+  y=0
+|                          [脸▣]  |  右上角：人脸识别开关按钮（40×30）
+|                                  |
+|   320 × 240 预览画面              |
+|                                  |
+|  [⏺录制]          [📷快门]       |  底部控制栏（已有）
++----------------------------------+
+```
+
+按钮状态：
+- 开启：高亮绿色 `#4caf50`，图标 `LV_SYMBOL_EYE_OPEN`
+- 关闭：灰色 `#888888`，图标 `LV_SYMBOL_EYE_CLOSE`
+
+### 5.2 新增控件和回调
+
+```c
+/* 新增静态控件变量 */
+static lv_obj_t *s_btn_face_detect = NULL;  /**< 人脸识别开关按钮 */
+
+/* 按钮点击回调 */
+static void _btn_face_detect_cb(lv_event_t *e)
+{
+    (void)e;
+    bool cur = camera_ctrl_face_detect_is_enabled();
+    camera_ctrl_face_detect_enable(!cur);
+    /* 更新按钮颜色与图标 */
+    _update_face_detect_btn(!cur);
+}
+
+static void _update_face_detect_btn(bool enabled)
+{
+    if (s_btn_face_detect == NULL) { return; }
+    lv_obj_set_style_bg_color(s_btn_face_detect,
+        enabled ? lv_color_hex(0x4caf50) : lv_color_hex(0x888888), 0);
+    lv_obj_t *icon = lv_obj_get_child(s_btn_face_detect, 0);
+    if (icon != NULL) {
+        lv_label_set_text(icon,
+            enabled ? LV_SYMBOL_EYE_OPEN : LV_SYMBOL_EYE_CLOSE);
+    }
+}
+```
+
+### 5.3 `_btn_camback_cb` 清理追加
+
+返回主界面时，同步清零新增控件指针：
+```c
+s_btn_face_detect = NULL;
+```
+
+---
+
+## 六、CMakeLists.txt 变更
+
+```cmake
+# 摄像头（含人脸识别服务）
+if(FEATURE_CAMERA)
+    list(APPEND APP_SRCS
+        "ctrl/camera_ctrl.c"
+        "ctrl/face_detect_service.cpp"    # ← 新增
+        "view/view_camera.c"
+    )
+    list(APPEND FEATURE_DEFS "FEATURE_CAMERA_EN=1")
+else()
+    list(APPEND FEATURE_DEFS "FEATURE_CAMERA_EN=0")
+endif()
+```
+
+同时在 `idf_component_register` 中增加 `esp-dl` 的 include 目录或通过 `REQUIRES` 引入：
+
+> **注意**：`esp-dl` 在 `13-human_face_detection` 中以本地 `components/` 形式存在。移植时需将 
+> `13-human_face_detection/components/esp-dl/` 整体复制到主项目的 `components/` 目录，或在 
+> 顶层 `CMakeLists.txt` 中通过 `set(EXTRA_COMPONENT_DIRS ...)` 引用其路径。
+
+---
+
+## 七、文件变更摘要
+
+### 新增文件
+
+| 路径 | 说明 |
+|------|------|
+| `main/ctrl/face_detect_service.h` | C 接口头文件（`face_detect_init/deinit/run`） |
+| `main/ctrl/face_detect_service.cpp` | C++ 实现（封装 `HumanFaceDetectMSR01 + MNP01`） |
+| `components/esp-dl/`（整目录） | 从 `13-human_face_detection/components/esp-dl/` 复制 |
+
+### 修改文件
+
+| 文件 | 修改内容 |
+|------|---------|
+| `main/ctrl/camera_ctrl.h` | 新增 `camera_ctrl_face_detect_enable()` 和 `camera_ctrl_face_detect_is_enabled()` 声明 |
+| `main/ctrl/camera_ctrl.c` | 新增 `s_face_detect_enabled` 变量；`_task_process_camera` 预览段加入 AI 调用；新增 `AI_SKIP_FRAMES` 宏；init/deinit 加入 `face_detect_init/deinit()` |
+| `main/view/view_camera.c` | 新增人脸识别开关按钮及其回调 `_btn_face_detect_cb` / `_update_face_detect_btn`；`_btn_camback_cb` 中清零 `s_btn_face_detect` |
+| `main/CMakeLists.txt` | FEATURE_CAMERA 块中追加 `"ctrl/face_detect_service.cpp"` |
+
+### 无需修改文件
+
+| 文件 | 理由 |
+|------|------|
+| `main/view/view_camera.h` | 对外接口 `view_camera_show()` 签名不变 |
+| `main/app_ui_common.h` | 调用方式不变 |
+| 拍照/录制路径代码 | 拍照使用 `frame->buf`，录制使用 `s_rec_bufs`，均不经过 `s_preview_buf`，无需改动 |
+
+---
+
+## 八、实施顺序
+
+```
+Step 1  复制 esp-dl 组件：将 13-human_face_detection/components/esp-dl 整目录
+        复制到主项目根目录的 components/ 下
+
+Step 2  face_detect_service.h：定义 C 接口（init / deinit / run）
+
+Step 3  face_detect_service.cpp：实现 C++ 封装
+        - face_detect_init()：new MSR01 + MNP01
+        - face_detect_run()：推理 + 原地 draw_detection_result
+        - face_detect_deinit()：delete
+
+Step 4  camera_ctrl.h：新增两个 API 声明
+        camera_ctrl_face_detect_enable(bool)
+        camera_ctrl_face_detect_is_enabled()
+
+Step 5  camera_ctrl.c：
+        - 顶部 include "face_detect_service.h"
+        - 新增 AI_SKIP_FRAMES 宏（初始值 3）
+        - 新增 s_face_detect_enabled / s_ai_frame_counter 静态变量
+        - camera_ctrl_init() 末尾调用 face_detect_init()
+        - _task_process_camera 步骤④预览段：memcpy 后插入 AI 调用
+        - 任务退出清理段调用 face_detect_deinit()
+        - 实现 camera_ctrl_face_detect_enable() / is_enabled()
+
+Step 6  view_camera.c：
+        - 声明 s_btn_face_detect 控件指针
+        - 创建控件（右上角，默认关闭状态）
+        - 实现 _btn_face_detect_cb 和 _update_face_detect_btn
+        - _btn_camback_cb 中清零 s_btn_face_detect
+
+Step 7  CMakeLists.txt：
+        - FEATURE_CAMERA 块追加 "ctrl/face_detect_service.cpp"
+        - 确认 INCLUDE_DIRS 已含 "ctrl"（已有，无需改动）
+
+Step 8  编译验证：解决 esp-dl 头文件路径、C/C++ 混编链接问题
+
+Step 9  烧录测试：
+        - 验证预览画面显示人脸框（绿色矩形 + 关键点）
+        - 拍照后确认 JPEG 文件无标注框
+        - 开启录制后确认 AVI 文件回放无标注框
+        - 切换开关按钮验证实时开关效果
+        - 验证无 AI 跳帧时预览流畅度，按需调整 AI_SKIP_FRAMES
+```
+
+---
+
+## 九、注意事项
+
+1. **C/C++ 混编**：`face_detect_service.cpp` 使用 C++ 编译，`face_detect_service.h` 通过 `extern "C"` 保证链接兼容。`camera_ctrl.c` 只需 `#include "face_detect_service.h"` 即可调用，无需感知 C++ 细节。
+
+2. **esp-dl 组件引入**：`esp-dl` 是预编译静态库（`libhuman_face_detect.a` 等），直接放入 `components/` 即可被 ESP-IDF 构建系统自动发现。若主项目顶层 `CMakeLists.txt` 已有 `set(EXTRA_COMPONENT_DIRS ...)` 或 `components/` 目录存在，则无需额外配置。
+
+3. **`s_preview_buf` 线程安全**：预览任务（Core 1）负责写入 `s_preview_buf`，LVGL 任务（Core 0）在 `lvgl_port_lock` 保护下读取。AI 检测在预览任务中同步执行（写完后立即 AI 标注再发事件），不存在读写竞争。
+
+4. **AI 检测耗时与 Watchdog**：单次推理约 100~200ms，预览任务在此期间阻塞，跳帧策略可缓解影响。若 Watchdog 超时，需在 sdkconfig 中适当调大 `CONFIG_ESP_TASK_WDT_TIMEOUT_S`（建议 10s），或启用任务 Watchdog 订阅。
+
+5. **内存占用**：MSR01 + MNP01 模型权重已预编译为静态库，Flash 占用约 2-3 MB，运行时推理临时内存由 esp-dl 内部管理（通常在 PSRAM 中），不影响 IRAM。
+
+6. **拍照期间 AI 不执行**：`_do_capture()` 内部持有 `frame`，此时整个 `_task_process_camera` 处于串行执行中（拍照结束后才继续预览循环），AI 检测天然不会与拍照冲突。
+
+7. **录制期间 AI 照常执行**：录制帧来自 `s_rec_bufs`（由 `memcpy(s_rec_bufs[buf_idx], frame->buf, ...)` 填充），与 `s_preview_buf` 相互独立，AI 标注不会污染录制内容。
+
+8. **关闭 AI 后残影问题**：每轮预览循环都先 `memcpy` 原始数据到 `s_preview_buf`，AI 关闭后立即显示无标注的干净帧，无残影。
+
+9. **`AI_SKIP_FRAMES` 调优**：初始值设为 3（约 5~8 fps AI 帧率）。若体验卡顿，可调大至 5（约 3~4 fps AI 帧率）；若 S3 性能充裕，可调小至 2 提升检测频率。
+
+---
+

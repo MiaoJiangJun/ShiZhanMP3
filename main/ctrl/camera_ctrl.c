@@ -15,6 +15,7 @@
  */
 
 #include "camera_ctrl.h"
+#include "face_detect_service.h"
 #include "../service/avi_service.h"
 #include "../service/sdcard_service.h"
 #include "../bsp/esp32_s3_szp.h"
@@ -40,6 +41,7 @@
 #define REC_BUF_COUNT     3                   /**< 录制帧三缓冲数量 */
 #define AUDIO_BUF_FRAMES  256                 /**< bsp_get_feed_data 单次读取帧数 */
 #define AVI_VIDEO_DIR     SDCARD_PICTURE_DIR  /**< 视频/照片存储目录 */
+#define AI_SKIP_FRAMES    3                   /**< 人脸识别跳帧数：每 N 帧检测一次，降低 CPU 占用 */
 
 /* ================================================================
  *  内部事件通知结构体（堆分配，回调返回后释放）
@@ -110,6 +112,10 @@ static int32_t                      s_vid_rgb_back_idx   = 0;
 static volatile bool                s_vid_seek_req       = false;
 static volatile uint32_t            s_vid_seek_target    = 0;
 static volatile bool                s_view_task_running  = false;
+
+/* -- 人脸识别 -- */
+static volatile bool s_face_detect_enabled = false; /**< 人脸识别开关（可运行时修改）*/
+static uint32_t      s_ai_frame_counter    = 0;      /**< 跳帧计数器 */
 
 /* ================================================================
  *  LVGL 异步通知辅助
@@ -558,12 +564,11 @@ static void _task_video_decode(void *arg)
                 uint32_t tgt = s_vid_seek_target;
                 if (tgt >= s_vid_total_frames) { tgt = s_vid_total_frames - 1; }
                 fseek(fp, (long)s_vid_frame_offsets[tgt], SEEK_SET);
-                if (s_vid_audio_buf != NULL) {
-                    vStreamBufferDelete(s_vid_audio_buf);
-                    s_vid_audio_buf = xStreamBufferCreateWithCaps(64 * 1024, 1,
-                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                }
+                /* 不在此删除/重建 s_vid_audio_buf：音频任务可能正阻塞在
+                   xStreamBufferReceive() 中，vStreamBufferDelete() 会损坏堆。
+                   残余旧音频数据量微小，由音频任务自然消耗即可。 */
                 s_vid_cur_frame = tgt;
+                prog_throttle   = 0;  /* seek 后立即刷新一次进度条 */
             }
             s_vid_seek_req = false;
         }
@@ -600,10 +605,18 @@ static void _task_video_decode(void *arg)
                 };
                 esp_jpeg_image_output_t out_info = {0};
                 if (esp_jpeg_decode(&jpeg_cfg, &out_info) == ESP_OK) {
-                    /* 通知 View 新帧就绪（LVGL 加锁保证线程安全） */
+                    /* 通知 View 新帧就绪，同时在同一把 LVGL 锁内更新进度条
+                       （直接调用比 lv_async_call 更可靠，避免 heap 分配失败时静默丢失）*/
                     if (s_event_cb != NULL) {
                         lvgl_port_lock(0);
                         s_event_cb(CAMERA_EVT_VID_FRAME, s_vid_rgb_buf[back_idx]);
+                        /* 每 6 帧（~0.4 s @ 15fps）刷新一次进度条 */
+                        if (++prog_throttle >= 6 && s_vid_total_frames > 0) {
+                            prog_throttle = 0;
+                            uint32_t prog = (uint32_t)((uint64_t)s_vid_cur_frame * 1000u
+                                                       / s_vid_total_frames);
+                            s_event_cb(CAMERA_EVT_VID_PROGRESS, &prog);
+                        }
                         lvgl_port_unlock();
                     }
                     back_idx = 1 - back_idx;
@@ -613,14 +626,6 @@ static void _task_video_decode(void *arg)
             }
             heap_caps_free(jpg_buf);
             s_vid_cur_frame++;
-
-            /* 每 30 帧投递一次进度（减少 lv_async_call 频率） */
-            if (++prog_throttle >= 30 && s_vid_total_frames > 0) {
-                prog_throttle = 0;
-                uint32_t prog = (uint32_t)((uint64_t)s_vid_cur_frame * 1000u
-                                           / s_vid_total_frames);
-                _post_vid_progress(prog);
-            }
 
             /* 帧率控制 + 贪婪读取紧随的音频 chunk */
             uint32_t delay_ms = s_vid_usec_per_frame / 1000u;
@@ -772,9 +777,26 @@ static void _task_process_camera(void *arg)
 
         /* ④ 预览帧刷新 */
         if (s_preview_buf != NULL) {
+            /* 先将原始帧复制到预览缓冲区（拍照/录制均使用 frame->buf，此后不再访问）*/
             memcpy(s_preview_buf, frame->buf,
                    (size_t)(CAMERA_PREVIEW_W * CAMERA_PREVIEW_H * 2));
             esp_camera_fb_return(frame);
+
+            /* 人脸识别叠加：仅修改 s_preview_buf，不影响拍照/录制路径 */
+            if (s_face_detect_enabled) {
+                s_ai_frame_counter++;
+                if (s_ai_frame_counter >= AI_SKIP_FRAMES) {
+                    s_ai_frame_counter = 0;
+                    /* 完整推理：结果同时缓存并绘制 */
+                    face_detect_run((uint16_t *)s_preview_buf,
+                                    CAMERA_PREVIEW_W, CAMERA_PREVIEW_H);
+                } else {
+                    /* 跳帧期间：重绘上次缓存的识别框，保持框持续可见 */
+                    face_detect_draw_last((uint16_t *)s_preview_buf,
+                                         CAMERA_PREVIEW_W, CAMERA_PREVIEW_H);
+                }
+            }
+
             if (s_event_cb != NULL) {
                 /* 直接调用（LVGL 任务与本任务不同，需加锁；
                    若性能允许可改用 lv_async_call 避免持锁） */
@@ -823,6 +845,7 @@ static void _task_process_camera(void *arg)
         s_vid_frame_offsets = NULL;
     }
 
+    face_detect_deinit();
     esp_camera_deinit();
     dvp_pwdn(1);
 
@@ -882,15 +905,35 @@ esp_err_t camera_ctrl_init(camera_event_cb_t event_cb)
         s_video_counter = 0;
     }
 
-    s_capture_requested = false;
-    s_rec_state         = CAMERA_REC_IDLE;
-    s_avi_fp            = NULL;
-    s_vid_state         = CAMERA_VID_IDLE;
-    s_view_task_running = false;
-    s_preview_running   = false;
+    s_capture_requested  = false;
+    s_rec_state          = CAMERA_REC_IDLE;
+    s_avi_fp             = NULL;
+    s_vid_state          = CAMERA_VID_IDLE;
+    s_view_task_running  = false;
+    s_preview_running    = false;
+    s_face_detect_enabled = false;
+    s_ai_frame_counter   = 0;
+
+    /* 初始化人脸检测服务（仅分配检测器对象，不执行推理）*/
+    face_detect_init();
 
     ESP_LOGI(TAG, "camera_ctrl_init OK");
     return ESP_OK;
+}
+
+void camera_ctrl_face_detect_enable(bool enable)
+{
+    s_face_detect_enabled = enable;
+    s_ai_frame_counter    = 0;  /* 重置计数器：开启后立即检测第一帧 */
+    if (!enable) {
+        face_detect_clear_last();  /* 清除缓存结果，避免关闭后残留显示 */
+    }
+    ESP_LOGI(TAG, "face detect %s", enable ? "ON" : "OFF");
+}
+
+bool camera_ctrl_face_detect_is_enabled(void)
+{
+    return s_face_detect_enabled;
 }
 
 void camera_ctrl_preview_start(uint8_t *preview_buf)
