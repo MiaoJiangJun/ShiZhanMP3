@@ -100,3 +100,23 @@ uint8_t music_ctrl_get_bits(void);
 
 /** @brief 释放文件列表内存，删除 audio_player，卸载 SD 卡 */
 void music_ctrl_deinit(void);
+
+/* ------------------------------------------------------------------ */
+/* PCM 原始数据钩子（供 view 层 FFT 频谱图使用）                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * @brief PCM 钩子函数类型。
+ *        在 audio_player 写 I2S 回调中调用，运行于 audio 任务上下文（非 LVGL 任务）。
+ *        实现必须极短，仅执行 memcpy 到双缓冲区，禁止阻塞。
+ * @param[in] samples     int16_t 交错多声道样本（左/右/左/右...）
+ * @param[in] num_samples 样本总数（= 帧数 × 声道数）
+ */
+typedef void (*music_pcm_hook_t)(const int16_t *samples, int32_t num_samples);
+
+/**
+ * @brief 注册 PCM 数据钩子，传 NULL 取消注册。
+ *        重复调用会覆盖前一个钩子。
+ * @param hook  钩子函数指针，或 NULL
+ */
+void music_ctrl_set_pcm_hook(music_pcm_hook_t hook);

@@ -1,4 +1,429 @@
 
+# 音乐播放器界面重设计计划（view_music 双屏 + FFT 频谱图）
+
+> 本文档描述 `view_music.c` 的重构设计：将单一界面拆分为"文件库界面"与"播放器界面"两个页面，并在播放器界面中加入基于 ESP-DSP `dsps_fft2r_fc32` 实现的实时频谱图。
+> 所有实现须符合 CODING_STANDARD.md 编码规范与 README.md 中的前后端分离架构。
+
+---
+
+## 零、核心约束
+
+| 约束 | 值 | 说明 |
+|------|-----|------|
+| 屏幕分辨率 | 320 × 240 px | 两个界面均占满全屏 |
+| LVGL 容器 | `icon_in_obj`（全局，320×240） | 与其他 view 模块一致 |
+| 字体 | `font_alipuhui20` (20px)，`lv_font_montserrat_14/20/24` | 保持与现有 UI 风格一致 |
+| DSP 库 | `espressif__esp-dsp`（已在 managed_components 中） | 提供 `dsps_fft2r_fc32` |
+| FFT 大小 | 256 点 | 平衡处理速度与频率分辨率（ESP32-S3 约 1ms 内完成） |
+| PCM 采样 | 16-bit, 44100 Hz / 48000 Hz, 双声道 | music_ctrl 提供 PCM 钩子 |
+| 主题色 | 橙色 `#f87c30` | 与现有界面保持统一 |
+
+---
+
+## 一、整体架构
+
+```
+view/view_music.c
+    ├── s_show_library()        ← 文件库界面（选目录、选歌、调音量）
+    └── s_show_player()         ← 播放器界面（进度、切歌、播放/暂停、FFT频谱图）
+              │
+              调用
+              ▼
+ctrl/music_ctrl.c（扩展 PCM 钩子接口）
+    ├── music_ctrl_set_pcm_hook()  ← 新增：注册 PCM 原始数据回调
+    └── ...（现有 API 不变）
+              │
+              调用
+              ▼
+espressif__esp-dsp（dsps_fft2r_fc32）← FFT 计算（仅在 view 层调用）
+```
+
+**核心原则**：
+- FFT 计算在 LVGL 定时器回调中执行（LVGL 任务上下文），无需单独创建任务
+- PCM 钩子由 audio_player 的内部写回调调用，写入双缓冲区，**不在 LVGL 任务中执行**
+- `view_music.c` 中**禁止**出现任何 `fopen/fread`；`music_ctrl.c` 中**禁止**出现任何 LVGL API
+
+---
+
+## 二、界面一：文件库界面（320×240）
+
+### 2.1 布局图
+
+```
++----------------------------------+  y=0
+| [←]       音乐播放器             |  40px  标题栏（橙色 #f87c30）
++----------------------------------+  y=40
+|                                  |
+|  [📁 点击选择音乐文件夹          ]|  y=52   按钮 w=280, h=36（灰底 #f0f0f0）
+|                                  |  y=88  （8px 间距）
+|  ┌──────────────────────────────▼|  y=96  下拉选曲列表 w=280, h=36
+|  |  歌曲名称 Dropdown            | |        font_alipuhui20
+|  └────────────────────────────── |  y=132
+|                                  |  y=132 （16px 间距）
+|  🔉 ──────────────────── 🔊      |  y=148  音量滑动条 w=220
+|        音量: 70                   |  y=168  音量数值标签
+|                                  |
+|  ╔══════════════════════════════╗|  y=188
+|  ║      ▶ 进入播放器            ║|  y=188  进入按钮 w=280, h=44
+|  ╚══════════════════════════════╝|  y=232
++----------------------------------+  y=240
+```
+
+### 2.2 交互说明
+
+| 控件 | 操作 | 效果 |
+|------|------|------|
+| `[←]` 返回按钮 | 点击 | `music_ctrl_deinit()` → 退出应用（同现有逻辑） |
+| 文件夹选择按钮 | 点击 | 弹出文件夹浏览覆盖层（复用现有 `s_open_folder_select()` 逻辑） |
+| 歌曲下拉列表 | 选择变化 | 更新当前索引（不自动播放，保持现有逻辑） |
+| 音量滑动条 | 拖动 | 实时调用 `music_ctrl_set_volume()` |
+| `▶ 进入播放器` 按钮 | 点击 | 销毁文件库界面对象，调用 `s_show_player()` 创建播放器界面 |
+
+### 2.3 LVGL 对象树
+
+```c
+icon_in_obj (320×240)
+  └── s_lib_cont           /* lv_obj, 320×240, 文件库容器 */
+        ├── title_bar      /* lv_obj, 320×40, #f87c30 */
+        │     ├── btn_back
+        │     └── lbl_title "音乐播放器"
+        ├── btn_folder     /* lv_btn, 280×36, 文件夹选择 */
+        │     └── s_label_folder_select
+        ├── s_music_list   /* lv_dropdown, 280×36 */
+        ├── s_volume_slider /* lv_slider, 220×10 */
+        ├── lbl_vol_min    /* LV_SYMBOL_VOLUME_MID */
+        ├── lbl_vol_max    /* LV_SYMBOL_VOLUME_MAX */
+        ├── lbl_vol_val    /* "70" 动态更新 */
+        └── btn_enter_player /* lv_btn, 280×44, #f87c30 → s_show_player() */
+```
+
+---
+
+## 三、界面二：播放器界面（320×240）
+
+### 3.1 布局图
+
+```
++----------------------------------+  y=0
+| [←库]   歌曲名称.mp3             |  40px  标题栏（橙色 #f87c30）
++----------------------------------+  y=40
+|  ▌▌▌▎▎▌▌▌▎▎▌▌▌▎▎▌▌▌▎▎▌▌▌▎▎▌▌▌▎   |  y=40
+|  ▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌▌  |  100px  FFT 频谱图区域
+|  ██████████████████████████████  |  y=140
++----------------------------------+  y=140
+|                                  |  y=148
+|  0:00 ──────────────────── 3:45  |  24px  进度条 + 时间标签
+|                                  |  y=172
++----------------------------------+  y=172
+|  [|◀]     [▶‖]     [▶|]          |  56px  控制按钮区
+|                                  |
++----------------------------------+  y=228
+|                                  |  y=228  （12px 底部留白）
++----------------------------------+  y=240
+```
+
+### 3.2 FFT 频谱图详细设计
+
+#### 频谱图尺寸
+
+| 参数 | 值 |
+|------|----|
+| 区域大小 | 300 × 90 px（左右各留 10px padding） |
+| 频带数量 | 20 条 |
+| 每条宽度 | 12 px |
+| 条间间距 | 3 px |
+| 总占用宽度 | 20 × (12+3) - 3 = 297 px ≈ 300 px |
+| 频谱图 Y 起始 | y=45（标题栏下 5px） |
+| 实现方式 | `lv_canvas`（静态像素绘制）或 20 个 `lv_bar`（简单实现，推荐） |
+
+#### FFT 计算流程
+
+```
+PCM 双缓冲区（s_pcm_buf[2][FFT_SIZE]，int16_t）
+        │
+        │ PCM 钩子（ISR级/audio任务写入，原子切换缓冲区索引）
+        ▼
+s_fft_timer_cb（每 100ms，LVGL 任务）
+  1. 取出非活跃缓冲区的 FFT_SIZE(256) 个 int16_t 样本（双声道取左声道或混合）
+  2. 转换为 float，乘 Hanning 窗（s_hann_table[256]，静态预计算）
+  3. dsps_fft2r_fc32(s_fft_buf, FFT_SIZE) → 原位 FFT
+  4. 计算幅度：mag[i] = sqrtf(re*re + im*im)，取前 FFT_SIZE/2=128 个频箱
+  5. 对数压缩：db[i] = 20*log10f(mag[i] / FFT_SIZE + 1e-6f)，钳位到 [-60, 0] dB
+  6. 线性映射：height = (db[i] + 60) / 60.0f * BAR_MAX_HEIGHT
+  7. 平滑：显示值 = max(prev * 0.75f, height)（快升慢降视觉效果）
+  8. 将 128 个频箱分组合并成 20 个频带（低频多箱合并，高频少合并 → 对数分组）
+  9. 更新 20 个 lv_bar 高度
+```
+
+#### FFT 频带分组（对数间隔）
+
+128 个频箱（0~22050 Hz），按对数分组映射到 20 个显示频带：
+
+| 频带 | 频率范围（近似） | 合并频箱数 |
+|------|----------------|----------|
+| 1-3  | 86~516 Hz      | 各 3 箱  |
+| 4-8  | 516~2.6kHz    | 各 5 箱  |
+| 9-14 | 2.6~8.6kHz    | 各 8 箱  |
+| 15-20| 8.6~22kHz     | 各 10 箱 |
+
+（具体分组边界在代码中通过 `s_band_starts[21]` 静态数组定义）
+
+#### 颜色方案（根据高度动态着色）
+
+| 高度比例 | 颜色 |
+|---------|------|
+| 0% ~ 50% | `#4caf50`（绿色） |
+| 50% ~ 75% | `#ffeb3b`（黄色） |
+| 75% ~ 100% | `#f44336`（红色） |
+
+（使用 `lv_bar` + 自定义 indicator 样式，或以 `lv_canvas` 像素绘制实现渐变）
+
+### 3.3 LVGL 对象树
+
+```c
+icon_in_obj (320×240)
+  └── s_player_cont          /* lv_obj, 320×240, 播放器容器 */
+        ├── title_bar        /* lv_obj, 320×40, #f87c30 */
+        │     ├── btn_back_to_lib  /* [←库] → s_show_library() */
+        │     └── s_lbl_track_name /* 当前歌曲名（长文本循环滚动） */
+        ├── s_spectrum_cont  /* lv_obj, 320×100, y=40, 频谱图容器（黑底） */
+        │     └── s_bars[20] /* 20 个 lv_bar，竖向，底部对齐 */
+        ├── s_progress_slider /* lv_slider, 200×8, y=156 */
+        ├── s_label_time_cur  /* "0:00" */
+        ├── s_label_time_total/* "0:00" */
+        ├── s_btn_play_pause  /* lv_btn, 50×50, 圆形, y=178 */
+        │     └── s_label_play_pause
+        ├── btn_prev          /* lv_btn, 50×50, y=178 */
+        └── btn_next          /* lv_btn, 50×50, y=178 */
+```
+
+### 3.4 交互说明
+
+| 控件 | 操作 | 效果 |
+|------|------|------|
+| `[←库]` 返回按钮 | 点击 | 停止 FFT 定时器、停止进度定时器 → `s_show_library()` |
+| 歌曲标题标签 | 长文本 | `LV_LABEL_LONG_SCROLL_CIRCULAR` 循环滚动 |
+| FFT 频谱图 | 自动 | 每 100ms 刷新一次（`s_fft_timer`） |
+| 进度条 | 拖动 | 按下时 `s_user_seeking=true`，释放时 `music_ctrl_seek()`|
+| 播放/暂停按钮 | 点击 | 复用现有 `s_btn_play_pause_cb` 逻辑 |
+| 上一首/下一首 | 点击 | 复用现有 `s_btn_prev_next_cb` 逻辑，同时更新标题标签 |
+
+---
+
+## 四、music_ctrl 扩展（新增 PCM 钩子）
+
+### 4.1 新增 API（`ctrl/music_ctrl.h`）
+
+```c
+/**
+ * @brief PCM 原始数据钩子函数类型。
+ *        在 audio_player 内部写 I2S 时调用，运行于 audio 任务上下文（非 LVGL 任务）。
+ *        实现必须极短（不可阻塞），仅执行 memcpy 到双缓冲区。
+ * @param[in] samples     PCM 样本数组（int16_t 交错声道，左/右/左/右...）
+ * @param[in] num_samples 样本总数（= 帧数 × 声道数）
+ */
+typedef void (*music_pcm_hook_t)(const int16_t *samples, int32_t num_samples);
+
+/**
+ * @brief 注册 PCM 数据钩子。传 NULL 取消注册。
+ *        仅允许注册一个钩子，重复注册会覆盖前者。
+ */
+void music_ctrl_set_pcm_hook(music_pcm_hook_t hook);
+```
+
+### 4.2 双缓冲区设计（`view_music.c` 内）
+
+```c
+#define FFT_SIZE  256
+#define FFT_BANDS 20
+
+/* 双缓冲（PCM 钩子写入，FFT 定时器读取） */
+static int16_t  s_pcm_buf[2][FFT_SIZE];
+static volatile uint8_t s_pcm_write_idx = 0;   /* 当前写缓冲区索引 */
+static volatile int32_t s_pcm_filled    = 0;    /* 当前写缓冲区已填充样本数 */
+
+/* FFT 工作缓冲区（float，复数交错 re[0],im[0],re[1],im[1],...） */
+static float    s_fft_buf[FFT_SIZE * 2];
+static float    s_hann_table[FFT_SIZE];  /* 静态预计算 Hanning 窗 */
+static float    s_band_mag[FFT_BANDS];   /* 平滑后的频带幅度（0.0~1.0） */
+
+/* 频带分组边界（频箱索引，含右端点，共 21 个值对应 20 个频带） */
+static const uint8_t s_band_starts[FFT_BANDS + 1] = {
+    0, 2, 4, 6, 9, 12, 16, 21, 27, 34,
+    43, 53, 64, 76, 89, 96, 102, 108, 114, 120, 128
+};
+```
+
+### 4.3 PCM 钩子实现（`view_music.c`）
+
+```c
+/* 运行于 audio 任务，必须极短 */
+static void s_pcm_hook(const int16_t *samples, int32_t num_samples)
+{
+    int32_t i = 0;
+    while (i < num_samples && s_pcm_filled < FFT_SIZE) {
+        /* 双声道：只取左声道（偶数下标），写入当前写缓冲 */
+        s_pcm_buf[s_pcm_write_idx][s_pcm_filled++] = samples[i];
+        i += 2; /* 跳过右声道 */
+    }
+    if (s_pcm_filled >= FFT_SIZE) {
+        /* 切换缓冲区（原子写，ESP32 单核操作可视为原子） */
+        s_pcm_write_idx ^= 1;
+        s_pcm_filled = 0;
+    }
+}
+```
+
+### 4.4 FFT 定时器回调（`view_music.c`，每 100ms，LVGL 任务）
+
+```c
+static void s_fft_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (audio_player_get_state() != AUDIO_PLAYER_STATE_PLAYING) return;
+
+    /* 读取非活跃缓冲区 */
+    uint8_t read_idx = s_pcm_write_idx ^ 1;
+    for (int32_t i = 0; i < FFT_SIZE; i++) {
+        float sample = (float)s_pcm_buf[read_idx][i] / 32768.0f;
+        s_fft_buf[2 * i]     = sample * s_hann_table[i]; /* 实部 × 汉宁窗 */
+        s_fft_buf[2 * i + 1] = 0.0f;                     /* 虚部 = 0 */
+    }
+
+    dsps_fft2r_fc32(s_fft_buf, FFT_SIZE); /* 原位 FFT */
+    dsps_bit_rev2r_fc32(s_fft_buf, FFT_SIZE); /* 位反转 */
+
+    /* 计算频带幅度并平滑 */
+    for (int32_t b = 0; b < FFT_BANDS; b++) {
+        float peak = 0.0f;
+        for (int32_t k = s_band_starts[b]; k < s_band_starts[b + 1]; k++) {
+            float re  = s_fft_buf[2 * k];
+            float im  = s_fft_buf[2 * k + 1];
+            float mag = sqrtf(re * re + im * im) / (FFT_SIZE / 2);
+            if (mag > peak) peak = mag;
+        }
+        float db   = 20.0f * log10f(peak + 1e-6f); /* -60 ~ 0 dB */
+        float norm = (db + 60.0f) / 60.0f;          /* 归一化 0~1 */
+        if (norm < 0.0f) norm = 0.0f;
+        if (norm > 1.0f) norm = 1.0f;
+        /* 快升慢降平滑 */
+        if (norm > s_band_mag[b]) {
+            s_band_mag[b] = norm;
+        } else {
+            s_band_mag[b] = s_band_mag[b] * 0.75f + norm * 0.25f;
+        }
+        /* 更新 bar 高度 */
+        int32_t bar_h = (int32_t)(s_band_mag[b] * BAR_MAX_HEIGHT);
+        lv_bar_set_value(s_bars[b], bar_h, LV_ANIM_OFF);
+    }
+}
+```
+
+---
+
+## 五、界面切换逻辑
+
+```
+view_music_show()
+      │
+      ├── bsp_sdcard_mount()
+      ├── music_ctrl_init(s_on_music_evt)
+      ├── s_fft_init()          ← 初始化 Hanning 窗、调用 dsps_fft2r_init_fc32()
+      └── s_show_library()      ← 创建文件库界面
+
+s_show_library()
+      │ 创建 s_lib_cont 及其子控件
+      │ 注册音量/文件夹/选歌回调
+      │ music_ctrl_set_pcm_hook(NULL)   ← 关闭 FFT 钩子
+      └── 等待用户点击"进入播放器"
+
+[点击"进入播放器"] → s_btn_enter_player_cb()
+      │ lv_obj_del(s_lib_cont)
+      └── s_show_player()
+
+s_show_player()
+      │ 创建 s_player_cont 及其子控件
+      │ music_ctrl_set_pcm_hook(s_pcm_hook)  ← 注册 PCM 钩子
+      │ s_progress_timer = lv_timer_create(s_progress_timer_cb, 500, NULL)
+      └── s_fft_timer = lv_timer_create(s_fft_timer_cb, 100, NULL)
+
+[点击播放器"←库"] → s_btn_back_to_lib_cb()
+      │ lv_timer_del(s_progress_timer)
+      │ lv_timer_del(s_fft_timer)
+      │ music_ctrl_set_pcm_hook(NULL)  ← 关闭 PCM 钩子
+      │ lv_obj_del(s_player_cont)
+      └── s_show_library()
+
+[点击库界面"←"] → s_btn_back_cb()
+      │ lv_timer_del（若存在）
+      │ music_ctrl_set_pcm_hook(NULL)
+      │ dsps_fft2r_deinit_fc32()
+      │ music_ctrl_deinit()
+      └── lv_obj_del(icon_in_obj)
+```
+
+---
+
+## 六、静态内存占用估算
+
+| 变量 | 大小 | 位置 |
+|------|------|------|
+| `s_pcm_buf[2][256]` | 1024 B | 静态（内部 RAM） |
+| `s_fft_buf[512]` (float) | 2048 B | 静态（内部 RAM） |
+| `s_hann_table[256]` (float) | 1024 B | 静态（内部 RAM，预计算一次） |
+| `s_band_mag[20]` (float) | 80 B | 静态（内部 RAM） |
+| ESP-DSP FFT 系数表（256点） | 1024 B | `dsps_fft2r_init_fc32` 内部分配（PSRAM 可选） |
+| **合计** | **~5.2 KB** | |
+
+---
+
+## 七、文件变更摘要
+
+### 修改文件
+
+| 文件 | 修改内容 |
+|------|---------|
+| `main/ctrl/music_ctrl.h` | 新增 `music_pcm_hook_t` 类型定义及 `music_ctrl_set_pcm_hook()` 声明 |
+| `main/ctrl/music_ctrl.c` | 实现 `music_ctrl_set_pcm_hook()`；在 audio_player 写回调中调用钩子 |
+| `main/view/view_music.c` | **完全重写**：拆分为 `s_show_library()` + `s_show_player()`，加入 FFT 相关代码 |
+
+### 无需修改文件
+
+| 文件 | 理由 |
+|------|------|
+| `main/view/view_music.h` | 对外接口 `view_music_show()` 签名不变 |
+| `main/app_ui_common.h` | 调用方式不变 |
+| `main/CMakeLists.txt` | ESP-DSP 已在 managed_components 中，无需手动添加 |
+
+---
+
+## 八、实施顺序
+
+```
+Step 1  music_ctrl.h：新增 music_pcm_hook_t 类型 + music_ctrl_set_pcm_hook() 声明
+Step 2  music_ctrl.c：实现 PCM 钩子注册逻辑，在 audio_player 写回调中触发
+Step 3  view_music.c：实现 s_fft_init()（Hanning 窗预计算 + dsps_fft2r_init_fc32）
+Step 4  view_music.c：实现 s_show_library()（文件夹选择 + 下拉选歌 + 音量滑动条 + 进入按钮）
+Step 5  view_music.c：实现 s_show_player()（标题栏 + 频谱图容器 + 20个bar + 进度条 + 控制按钮）
+Step 6  view_music.c：实现 s_pcm_hook() 双缓冲写入，s_fft_timer_cb() FFT 计算与 bar 更新
+Step 7  view_music.c：实现界面切换回调（s_btn_enter_player_cb / s_btn_back_to_lib_cb）
+Step 8  整体联调：验证 FFT 频谱响应、界面切换流畅度、内存占用
+```
+
+---
+
+## 九、注意事项
+
+1. **PCM 钩子线程安全**：钩子在 audio 任务中调用，双缓冲区切换依赖单字节原子写（`s_pcm_write_idx ^= 1`），ESP32-S3 Xtensa 单指令写入可视为原子，无需互斥锁。
+2. **FFT 未初始化保护**：`s_fft_timer_cb` 开头检查 `dsps_fft2r_initialized == 1`，避免未初始化时崩溃。
+3. **`lv_bar` 竖向设置**：使用 `lv_obj_set_style_transform_angle` 或直接设置 `height > width` + `lv_bar` 方向为 `LV_BAR_MODE_NORMAL`，`lv_bar_set_range(bar, 0, BAR_MAX_HEIGHT)`，根据当前 LVGL 版本选择合适的竖向 bar 实现方式（lv_bar 在 lvgl8 默认横向，竖向需设置尺寸为高>宽，但仍是水平进度条方向——考虑改用 `lv_obj` + `lv_obj_set_height` 动态调整代替 `lv_bar`）。
+4. **频谱图底部对齐**：使用父容器 `s_spectrum_cont` 的坐标系，每个频谱 bar 固定 x 坐标，y 坐标 = 容器高度 - bar_height（底部对齐视觉效果）。建议用 `lv_obj` 而非 `lv_bar` 实现，直接设置高度和 y 坐标，更灵活。
+5. **dsps_bit_rev2r_fc32**：FFT 执行后需调用位反转，确认 ESP-DSP 版本是否独立提供此函数（部分版本在 `dsps_fft2r_fc32` 内部已处理，需查头文件确认）。
+6. **音量标签实时更新**：文件库界面的音量滑动条事件回调中，同时调用 `lv_label_set_text_fmt(lbl_vol_val, "%d", vol)` 更新数值显示。
+7. **文件夹覆盖层复用**：`s_open_folder_select()` 逻辑保持不变，仍在 `lv_scr_act()` 上叠加覆盖层，两个界面均可触发。
+
+---
+
 # 小说阅读器功能实现计划（view_novel / novel_ctrl）
 
 > 本文档描述小说阅读器功能的完整设计：文件浏览器、静态翻页阅读器、内存策略、ctrl/view 分层接口。

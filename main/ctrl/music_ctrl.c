@@ -39,6 +39,9 @@ static uint8_t  s_bits              = 16;
 /* LVGL 层回调 */
 static music_cb_t s_cb = NULL;
 
+/* PCM 钩子（view 层 FFT 频谱图使用） */
+static music_pcm_hook_t s_pcm_hook = NULL;
+
 /* ------------------------------------------------------------------ */
 /* 文件列表管理                                                        */
 /* ------------------------------------------------------------------ */
@@ -180,6 +183,10 @@ static esp_err_t s_write_fn(void *buf, size_t len, size_t *written, uint32_t tim
 {
     esp_err_t ret = bsp_i2s_write(buf, len, written, timeout_ms);
     s_pcm_written += *written;
+    /* 通知 PCM 钩子（仅在已注册且有数据时调用） */
+    if (s_pcm_hook && *written > 0) {
+        s_pcm_hook((const int16_t *)buf, (int32_t)(*written / sizeof(int16_t)));
+    }
     return ret;
 }
 
@@ -354,8 +361,14 @@ void music_ctrl_deinit(void)
     audio_player_delete();
     s_free_file_list();
     bsp_sdcard_unmount();
-    s_cb = NULL;
+    s_cb       = NULL;
+    s_pcm_hook = NULL;
     ESP_LOGI(TAG, "deinit OK");
+}
+
+void music_ctrl_set_pcm_hook(music_pcm_hook_t hook)
+{
+    s_pcm_hook = hook;
 }
 
 /* ------------------------------------------------------------------ */
