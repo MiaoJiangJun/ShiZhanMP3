@@ -14,6 +14,7 @@
 #include "view_wifi.h"
 #include "view_bluetooth.h"
 #include "view_novel.h"
+#include "view_draw.h"
 #if FEATURE_WIFI_EN
 #include "ctrl/wifi_ctrl.h"
 #endif
@@ -252,6 +253,17 @@ void view_main_show(void)
     lv_label_set_text(lbl7, "小说");
     lv_obj_align(lbl7, LV_ALIGN_CENTER, 0, 0);
 
+    /* 图标8: 画图 */
+    lv_obj_t *icon8 = lv_btn_create(s_tile[1]);
+    lv_obj_add_style(icon8, &s_btn_style, 0);
+    lv_obj_set_style_bg_color(icon8, lv_color_hex(0x4169E1), 0);
+    lv_obj_set_pos(icon8, 120, 12);
+    lv_obj_add_event_cb(icon8, view_draw_show, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbl8 = lv_label_create(icon8);
+    lv_obj_set_style_text_font(lbl8, &font_alipuhui20, 0);
+    lv_label_set_text(lbl8, "画图");
+    lv_obj_align(lbl8, LV_ALIGN_CENTER, 0, 0);
+
     /* ---- 页面指示点（居中，位于 tileview 下方底部）---- */
     /* 2 个 8×8 圆点，间距 6 px，整体水平居中于 320 px 宽屏幕 */
     for (int i = 0; i < 2; i++) {
@@ -279,6 +291,7 @@ void ai_open_icon4(void) { view_camera_show(NULL);    }
 void ai_open_icon5(void) { view_wifi_show(NULL);      }
 void ai_open_icon6(void) { view_bluetooth_show(NULL); }
 void ai_open_icon7(void) { view_novel_show(NULL);     }
+void ai_open_icon8(void) { view_draw_show(NULL);      }
 
 void ai_tuichu(void)
 {
