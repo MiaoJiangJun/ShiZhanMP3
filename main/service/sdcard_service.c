@@ -27,6 +27,14 @@ extern sdmmc_card_t *sdmmc_card;
  *  公开 API 实现
  * ================================================================ */
 
+/**
+ * @brief 幂等挂载：若 SD 卡已挂载则直接返回 ESP_OK，否则执行挂载。
+ *
+ * 设计原则：调用方无需判断当前挂载状态，每次使用 SD 卡前
+ * 都可安全调用此函数，确保文件系统处于就绪状态。
+ * 通过检查全局句柄 sdmmc_card != NULL 判断挂载状态
+ *（由 bsp_sdcard_mount 赋值，bsp_sdcard_unmount 后置 NULL）。
+ */
 esp_err_t sdcard_service_ensure_mounted(void)
 {
     if (sdmmc_card != NULL) {
@@ -53,6 +61,22 @@ esp_err_t sdcard_service_ensure_picture_dir(void)
     return ESP_OK;
 }
 
+/**
+ * @brief 扫描照片目录，找出最大编号并初始化照片计数器。
+ *
+ * 算法（线性扫描）：
+ *   1. stat() 检查目录是否存在
+ *   2. opendir() + readdir() 遍历所有条目
+ *   3. sscanf(name, "picture_%d.jpg", &num) 解析文件名
+ *      — 仅匹配格式完全符合 "picture_NNN.jpg" 的条目
+ *      — 解析结果为 1 时（恰好匹配一个整数）与 max_num 比较
+ *   4. 将 max_num 写入 *out_counter
+ *
+ * 设计意图：断电重启后不从 0 开始编号，避免覆盖已有照片。
+ * 启动时调用一次，后续每拍一张照片 (*out_counter)++ 即可。
+ *
+ * @param out_counter [out] 写入当前最大序号（若目录为空则为 0）。
+ */
 void sdcard_service_init_photo_counter(int32_t *out_counter)
 {
     if (out_counter == NULL) {
@@ -86,6 +110,15 @@ void sdcard_service_init_photo_counter(int32_t *out_counter)
     ESP_LOGI(TAG, "Photo counter initialized to %"PRId32, *out_counter);
 }
 
+/**
+ * @brief 扫描照片目录，找出最大视频编号并初始化视频计数器。
+ *
+ * 算法与 sdcard_service_init_photo_counter 完全相同，
+ * 区别仅在匹配格式为 "video_%d.avi"。
+ * 断电重启后不从 0 重新录制，避免覆盖已有视频文件。
+ *
+ * @param out_counter [out] 写入当前最大序号（若目录为空则为 0）。
+ */
 void sdcard_service_init_video_counter(int32_t *out_counter)
 {
     if (out_counter == NULL) {

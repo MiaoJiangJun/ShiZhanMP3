@@ -6,6 +6,39 @@
  * View 层通过本头文件发起操作（同步调用），ctrl 层完成后通过
  * 已注册的事件回调（在 LVGL 上下文中执行）通知 View 刷新 UI。
  *
+ * ## 模块整体架构
+ * ```
+ * ┌──────────────────────────────────────────────────────────────┐
+ * │                    camera_ctrl 多任务架构                    │
+ * ├────────────────────────┬─────────────────────────────────────┤
+ * │     预览/拍照/录制      │          视频播放                    │
+ * │                        │                                     │
+ * │ task_process_camera     │  _task_video_decode (Core-1, P5)   │
+ * │   (Core-1, P5)         │   └─ MJPEG 解码 → s_vid_rgb_buf    │
+ * │   ├─ 拍照请求处理       │      + 音频推入 s_vid_audio_buf     │
+ * │   ├─ 录制触发(三缓冲)   │                                     │
+ * │   └─ 预览帧 + AI叠加    │  _task_video_audio (Core-0, P6)   │
+ * │                        │   └─ StreamBuffer → I2S 输出       │
+ * │ _task_audio_record      │                                     │
+ * │   (Core-0, P6)         │                                     │
+ * │   └─ 4ch→2ch + Stream  │                                     │
+ * │                        │                                     │
+ * │ _task_record_write      │                                     │
+ * │   (Core-1, P4)         │                                     │
+ * │   └─ Queue → JPEG → AVI│                                     │
+ * └────────────────────────┴─────────────────────────────────────┘
+ * ```
+ *
+ * ## 事件回调执行上下文
+ * `camera_event_cb_t` 通过 `lv_async_call()` 投入 LVGL 任务队列执行，
+ * 调用时已持有 LVGL 锁，可直接操作任意 LVGL 控件。
+ *
+ * ## 三缓冲录制原理（简要）
+ * 预览任务从 `s_rec_free_queue` 取空闲缓冲 → memcpy 原始帧 →
+ * 推入 `s_rec_ready_queue`。写入任务从队列取出 → JPEG 压缩 →
+ * 写入 AVI → 归还到 free_queue。队列满时丢弃当前帧（无阻塞），
+ * 确保预览帧率不受磁盘写入速度影响。
+ *
  * 依赖层级：ctrl → service → bsp（单向，不得反向依赖 lvgl）
  *
  * @author Team

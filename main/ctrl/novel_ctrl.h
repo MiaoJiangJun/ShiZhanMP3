@@ -1,7 +1,34 @@
 /**
  * @file novel_ctrl.h
- * @brief 小说阅读器控制器层：文件管理、预读缓冲填充、页历史栈翻页。
+ * @brief 小说阅读器控制层：文件管理、预读缓冲填充、页历史栈翻页。
  *        View 层通过此头文件调用，本层不含任何 LVGL 代码。
+ *
+ * ## 页面渲染工作流
+ * ```
+ *  novel_ctrl_open(path)
+ *    └─► 打开文件 → UTF-8 BOM 检测 → s_content_start = BOM后偏移
+ *
+ *  [进入 View 层分页循环]
+ *
+ *  novel_ctrl_fill_buf(buf, size)    (可重复调用，不修改状态)
+ *    └─► 从 s_cur_offset 预读最多 4096 字节
+ *       │    + UTF-8 尾部截断（不切中多字节字符）
+ *       └─► 返回字节数 n
+ *
+ *  [View 层 LVGL 动态测量：本页实际用了多少字节?]
+ *    └─ bytes_used
+ *
+ *  novel_ctrl_advance_page(bytes_used)
+ *    └─► 压栈 s_cur_offset → s_cur_offset += bytes_used
+ *
+ *  novel_ctrl_back_page()
+ *    └─► 弹栈 s_cur_offset
+ * ```
+ *
+ * ## 页历史栈设计
+ * 每次 advance_page 都将当前偏移压入 s_page_stack[512]。
+ * 栈满后丢弃最旧记录，维持最近 512 页的回退能力。
+ * jump_to_page 清空栈，此后无法后退。
  */
 #pragma once
 

@@ -41,6 +41,54 @@ static inline void _write_fourcc(FILE *fp, const char *cc)
 }
 
 /* ================================================================
+ * RIFF/AVI 文件格式结构总览（双流 MJPEG + PCM）
+ * ================================================================
+ *
+ * AVI 文件基于 RIFF 容器格式（Resource Interchange File Format）：
+ * 所有数据以"chunk"为单位组织，格式：4字节FourCC + 4字节大小 + 数据。
+ * 可嵌套的"LIST"chunk 用于组织层级结构。
+ *
+ *  文件偏移 | Chunk  | 大小  | 说明
+ *  ---------|--------|-------|--------------------------------------
+ *   0       | RIFF   |  总-8 | 文件首部，类型="AVI "
+ *   12      | LIST   |   292 | hdrl 列表（文件头部说明）
+ *   24      |  avih  |    56 | 主 AVI 头（帧率/分辨率/流数量）
+ *   92      | LIST   |   116 | strl 视频流列表
+ *  104      |  strh  |    56 | 视频流头（vids + MJPG）
+ *  168      |  strf  |    40 | BITMAPINFOHEADER（宽高/位深）
+ *  216      | LIST   |    92 | strl 音频流列表
+ *  228      |  strh  |    56 | 音频流头（auds + PCM）
+ *  292      |  strf  |    16 | PCMWAVEFORMAT（采样率/通道数）
+ *  312      | LIST   |  占位 | movi 媒体数据区（大小录制结束后回填）
+ *  324      |  00dc  |  可变 | 第一帧 MJPEG 图像 chunk
+ *  ...      |  01wb  |  可变 | 第一段 PCM 音频 chunk
+ *  ...      |  00dc  |  可变 | 第二帧 MJPEG ...（视音频交替出现）
+ *  末尾     |  idx1  |  可变 | 帧索引块（每帧 16 字节，支持 seek）
+ *
+ *  chunk 命名规则：
+ *    "00dc" => Stream 0（视频流）, Compressed Data（MJPEG）
+ *    "01wb" => Stream 1（音频流）, Wave Bytes（PCM）
+ *
+ * ================================================================
+ * finalize 五步回填机制
+ * ================================================================
+ *  录制期间以下字段写 0 占位，录制结束后通过 fseek 精确回填：
+ *
+ *  偏移 (宏)               | 字段                   | 回填内容
+ *  ------------------------|------------------------|-------------------
+ *  AVI_RIFF_SIZE_OFFSET(4) | RIFF.size              | 文件总字节数 - 8
+ *  AVI_AVIH_OFFSET+16(48)  | avih.dwTotalFrames     | 实际录制帧数
+ *  AVI_STRH_OFFSET+32(140) | 视频strh.dwLength      | 实际录制帧数
+ *  AVI_MOVI_OFFSET+4(316)  | movi.size              | movi区域字节数
+ *  AVI_AUDIO_DWLEN_OFF(264)| 音频strh.dwLength      | 音频采样块数
+ *
+ *  额外：用实际录制耗时计算真实帧率：
+ *    dwMicroSecPerFrame = elapsed_ms × 1000 / frame_count
+ *    视频strh.dwScale = elapsed_ms, dwRate = frame_count × 1000
+ *    （dwRate/dwScale 即实际 fps，防止播放速度与录制速度不符）
+ * ================================================================ */
+
+/* ================================================================
  *  公开 API 实现
  * ================================================================ */
 

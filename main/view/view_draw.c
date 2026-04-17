@@ -72,6 +72,15 @@ static const int32_t s_pen_sizes[5] = {1, 4, 8, 13, 20};
 /* ================================================================
  *  绘制模式枚举
  * ================================================================ */
+
+/**
+ * @brief 画布绘制模式枚举
+ *
+ * - PEN：自由绘笔（lv_canvas_draw_line 连接前后两点）
+ * - ERASER：橡皮（等同 PEN 但颜色强制为白色）
+ * - RECT：矩形（PRESSED 时快照缓冲，PRESSING 时预览，RELEASED 时提交）
+ * - CIRCLE：圆形（同 RECT 策略，利用 lv_canvas_draw_arc 360°绘圆）
+ */
 typedef enum {
     DRAW_MODE_PEN    = 0,
     DRAW_MODE_ERASER = 1,
@@ -81,6 +90,18 @@ typedef enum {
 
 /* ================================================================
  *  静态控件 & 状态变量（s_ 前缀）
+ *
+ *  命名规则：s_ 前缀表示 static 文件级变量，_ 前缀内部函数。
+ *
+ *  页面（Page）管理策略：
+ *   本应用使用"手动页面切换"而非 lv_tabview/lv_tileview：
+ *   同一时刻只有一个页面可见（通过 LV_OBJ_FLAG_HIDDEN 控制），
+ *   优点是不受 tileview 在低内存设备上的滚动限制，控制更精确。
+ *
+ *  s_snapshot_buf（查看器/形状预览双用途）：
+ *   1. 矩形/圆形拖拽预览：PRESSED 时快照画布 → PRESSING 时恢复快照+绘预览
+ *   2. 图像查看器：解码 BMP 文件到此缓冲 → lv_canvas_set_buffer 展示
+ *   两种用途不同时发生（互斥），因此可以复用同一块 PSRAM。
  * ================================================================ */
 
 /* 根容器 & 页面 */
@@ -356,11 +377,27 @@ static int32_t _scan_drawing_counter(void)
 }
 
 /**
- * @brief 将画布内容保存为标准 24 位 BMP 文件到 SD 卡。
+ * @brief 将画布内容保存为标准 24 位 BMP 文件（保存到 SD 卡）
  *
- * 保存路径：/sdcard/picture/drawing_NNN.bmp
- * 格式：BGR24，行从下到上（BMP 标准）。
- * 失败时显示弹窗提示用户。
+ * BMP 文件格式简介（共 54 字节头部）：
+ *  ┌─── 14 字节 BMP FileHeader ───┐
+ *  │ "BM"（2B）│ 文件大小（4B LE）│ 保留（4B）│ 像素偏移=54（4B LE）│
+ *  └──────────────────────────────┘
+ *  ┌─── 40 字节 BITMAPINFOHEADER ─┐
+ *  │ 头大小=40 │ 宽 │ 高（正值=行由下到上）│ planes=1 │ bpp=24 │ 压缩=0 │ ... │
+ *  └──────────────────────────────┘
+ *  ┌─── 像素数据（BGR24，行从下到上）─┐
+ *  │ Y=H-1 到 Y=0 逐行，每行 Row_Stride=W×3 字节                        │
+ *  └──────────────────────────────────┘
+ *
+ * RGB565 → BGR24 转换：
+ *  r = (px >> 11 & 0x1F) << 3   （5bit → 8bit，低 3 位补 0）
+ *  g = (px >>  5 & 0x3F) << 2   （6bit → 8bit，低 2 位补 0）
+ *  b = (px       & 0x1F) << 3   （5bit → 8bit，低 3 位补 0）
+ *  写入顺序：B, G, R（BMP 规范是 BGR 而非 RGB）
+ *
+ * row_buf[320×3] 用 static 而非局部，避免栈溢出（960 字节）。
+ * LVGL 单线程保证此 static 不会发生竞争。
  */
 static void _save_bmp(void)
 {
@@ -546,8 +583,25 @@ static void _btn_back_cb(lv_event_t *e)
 }
 
 /**
- * @brief 画布触摸事件处理（PRESSED / PRESSING / RELEASED）。
- *        坐标已为画布本地坐标（由 _canvas_touch_cb 内换算）。
+ * @brief 画布触摸事件处理（PRESSED / PRESSING / RELEASED）
+ *
+ * 坐标说明：
+ *  lv_indev_get_point 返回的是屏幕绝对坐标（相对屏幕左上角）。
+ *  画布位于顶栏下方，偏移 TOP_BAR_H=30px，因此需要减去该偏移：
+ *    pt.y = abs_pt.y - TOP_BAR_H
+ *  随后对 [0, CANVAS_W/H-1] 做边界裁剪，防止越界写入 s_canvas_buf。
+ *
+ * 形状预览机制（矩形/圆形）：
+ *  "快照-恢复-预览-提交"四步模式：
+ *  1. PRESSED：将当前 s_canvas_buf 拷贝到 s_snapshot_buf（快照保存）
+ *  2. PRESSING：将 s_snapshot_buf 还原到 s_canvas_buf，
+ *               再在其上绘制当前形状（实时预览），调用 lv_obj_invalidate 触发重绘
+ *  3. RELEASED：最后一次还原 + 绘制最终形状（提交）
+ *  这样每帧预览形状都从干净的底图上重绘，避免形状叠加产生残影。
+ *
+ * 笔/橡皮折线平滑：
+ *  s_prev_point 记录前一触摸点，连线 prev→cur 实现连续笔迹。
+ *  s_prev_point.x=-1 时（刚按下或释放后）只绘制单点，避免跟上一次笔触连线。
  */
 static void _canvas_touch_cb(lv_event_t *e)
 {
@@ -629,8 +683,10 @@ static void _canvas_touch_cb(lv_event_t *e)
 }
 
 /**
- * @brief 绘制模式按钮回调（笔/橡皮/矩形/圆形）。
- *        user_data 携带 draw_mode_t 强转的整数。
+ * @brief 绘制模式按钮回调（笔/橡皮/矩形/圆形）
+ *
+ * 使用 (void*)(intptr_t)draw_mode_t 传递枚举值（同 view_novel.c 的 delta 模式），
+ * 避免为 4 个模式分别写 4 个回调函数。
  */
 static void _mode_btn_cb(lv_event_t *e)
 {
@@ -888,7 +944,20 @@ static void _refresh_gallery(void)
 }
 
 /**
- * @brief 读取指定索引的 BMP 文件，解码到 s_snapshot_buf（RGB565）并显示查看器。
+ * @brief 读取指定索引的 BMP 文件，解码到 s_snapshot_buf（RGB565）并显示查看器
+ *
+ * BMP 加载流程（与保存逆向）：
+ *  1. fseek(fp, 54, SEEK_SET)：跳过 54 字节文件头直接读取像素数据。
+ *  2. 逐行读取（y 从 CANVAS_H-1 到 0，BMP 行序从下到上），
+ *     每行 CANVAS_W×3 字节，存入静态 row_buf。
+ *  3. BGR24 → RGB565：
+ *     b = row_buf[x*3+0], g = row_buf[x*3+1], r = row_buf[x*3+2]
+ *     px = (r>>3)<<11 | (g>>2)<<5 | (b>>3)
+ *  4. 写入 s_snapshot_buf（复用形状预览缓冲）。
+ *  5. lv_canvas_set_buffer 将 s_viewer_canvas 指向新数据 → lv_obj_invalidate 触发重绘。
+ *
+ * @note s_snapshot_buf 在此被用作图像查看缓冲，
+ *       因此查看器显示期间不能进行形状绘制预览（互斥使用）。
  */
 static void _load_and_show_bmp(int idx)
 {
@@ -951,8 +1020,14 @@ static void _load_and_show_bmp(int idx)
 }
 
 /**
- * @brief 读取指定索引的 BMP 文件，解码到 s_canvas_buf（RGB565）并进入绘图页。
- *        用于"打开画布"功能，允许用户在已保存图像上继续绘制。
+ * @brief 读取指定索引的 BMP 文件，解码到 s_canvas_buf（RGB565）并进入绘图页
+ *
+ * 与 _load_and_show_bmp 的区别：
+ *  - 目标缓冲是 s_canvas_buf（而非 s_snapshot_buf），直接覆盖当前画布内容。
+ *  - 解码完成后调用 lv_canvas_set_buffer + lv_obj_invalidate 刷新画布显示。
+ *  - 切换到画布页，用户可以在已有图像上继续绘制（"打开画布"功能）。
+ *
+ * 此函数仅在 s_gallery_open_mode=true 时由 _gallery_item_cb 调用。
  */
 static void _load_bmp_to_canvas(int idx)
 {
@@ -1053,7 +1128,12 @@ static void _btn_open_canvas_cb(lv_event_t *e)
 }
 
 /**
- * @brief 画册列表项点击回调（打开查看器）。
+ * @brief 画册列表项点击回调
+ *
+ * user_data 存储列表项索引（(void*)(intptr_t)i），用于查找 s_gallery_names[i]。
+ * 根据 s_gallery_open_mode 模式区分：
+ *  - false（查看模式）：解码到 s_snapshot_buf → 查看器页展示
+ *  - true（打开编辑）  ：解码到 s_canvas_buf  → 画布页继续绘制
  */
 static void _gallery_item_cb(lv_event_t *e)
 {
@@ -1435,10 +1515,22 @@ static void _build_page_launch(lv_obj_t *page)
  * ================================================================ */
 
 /**
- * @brief 打开画图应用。
+ * @brief 打开画图应用（公共入口）
  *
- * 每次调用都重新创建 UI（确保画布干净，颜色/工具状态重置为默认值）。
- * @param[in] e LVGL 事件指针（按钮回调时非 NULL，AI 语音控制时传 NULL）
+ * 内存申请策略：
+ *  - s_canvas_buf（~106KB）和 s_snapshot_buf（~106KB）均从 PSRAM 分配
+ *    （MALLOC_CAP_SPIRAM：使用 8MB PSRAM，ESP32-S3 内部 SRAM 不足以容纳）。
+ *  - s_snapshot_buf 分配失败时不视为致命错误，仅禁用形状预览功能。
+ *
+ * 防重入：若 s_root_obj != NULL 表示已有实例运行，调用 lv_obj_move_foreground
+ *  将已有界面置顶（不重新创建，避免内存泄漏）。
+ *
+ * 页面裁剪（clip_corner / clip）：
+ *  所有页面容器的坐标从 (0, TOP_BAR_H) 开始（顶栏下方），
+ *  高度 = VIEW_SCREEN_H - TOP_BAR_H，确保内容不覆盖顶栏。
+ *
+ * icon_in_obj = s_root_obj, icon_flag = 8：
+ *  与其他模块保持一致，供全局状态管理使用（如 AI 语音退出）。
  */
 void view_draw_show(lv_event_t *e)
 {

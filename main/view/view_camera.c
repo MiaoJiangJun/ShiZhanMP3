@@ -1,12 +1,37 @@
 /**
  * @file view_camera.c
- * @brief 摄像头视图层实现
+ * @brief 摄像头视图层实现（OV2640 + LVGL + PSRAM 双缓冲预览）
  *
- * 职责：
- *  - 创建/销毁摄像头 UI 控件（预览区、快门按钮、录制按钮、相册按钮、状态标签）
- *  - 响应 ctrl 层事件回调，刷新 UI 显示状态
- *  - 不包含任何 I/O、RTOS 任务、或 SD 卡操作
+ * ─────────────────────────────────────────────────────────────────
+ * 【系统架构】
  *
+ *   摄像头任务（camera_ctrl）在 Core1 上运行，采集 JPEG 帧后：
+ *     1. 在 ctrl 内部解码为 RGB565 到 s_preview_buf（PSRAM，~150KB）
+ *     2. 通过 _camera_event_handler（CAMERA_EVT_PREVIEW_FRAME）通知 View
+ *     3. View 在 LVGL 上下文中调用 lv_img_set_src 更新屏幕
+ *
+ *   s_preview_dsc.data 始终指向 s_preview_buf，只需更新指针本身
+ *   （实际上每帧原地解码到同一块 PSRAM），LVGL 刷新时直接读取。
+ *
+ * 【预览缓冲 PSRAM 原因】
+ *   320×240×2（RGB565）= 153600 字节 ≈ 150 KB。
+ *   ESP32-S3 DRAM 堆剩余约 200~300KB，若各模块都从 DRAM 分配大缓冲
+ *   则容易 OOM，因此预览缓冲强制从 PSRAM（MALLOC_CAP_SPIRAM）申请。
+ *
+ * 【JPEG 解码（照片查看器）】
+ *   用 espressif__esp_jpeg 组件硬件解码 JPEG，在独立 FreeRTOS 任务中执行：
+ *     _task_view_photo → esp_jpeg_decode → lv_img_create（LVGL 上下文）
+ *   之所以用独立任务：JPEG 文件可能达到数百 KB，fread + 解码耗时数十到数百 ms，
+ *   在 LVGL 任务中同步执行会冻结 UI。
+ *
+ * 【录制状态机】
+ *   CAMERA_REC_IDLE → CAMERA_REC_RECORDING → CAMERA_REC_IDLE
+ *   UI 响应：
+ *     IDLE：录制按钮灰色 + VIDEO 图标，快门按钮可用
+ *     RECORDING：录制按钮红色 + STOP 图标，快门按钮禁用，REC 计时标签显示
+ *   停止时按钮先 DISABLED 防止重复触发，等 CAMERA_EVT_REC_STOPPED 解禁。
+ *
+ * ─────────────────────────────────────────────────────────────────
  * @author Team
  * @date 2026-04-09
  */
@@ -38,43 +63,68 @@ LV_FONT_DECLARE(font_alipuhui20);
 
 /* ================================================================
  *  视图层静态控件持有（s_ 前缀）
+ *
+ *  所有控件指针在进入/退出摄像头应用时被明确设为 NULL。
+ *  _camera_event_handler 对所有指针判 NULL，保证即使 UI 已被
+ *  销毁、ctrl 仍有异步事件传来也不会崩溃。
  * ================================================================ */
 
-/* 顶层容器（整个摄像头 UI 根对象） */
+/** 顶层容器（整个摄像头 UI 根对象），等同 icon_in_obj */
 static lv_obj_t *s_root_obj       = NULL;
 
-/* 预览区 */
+/* ——— 预览区 ——— */
+/**
+ * s_img_preview：全屏 lv_img 对象，每帧通过 lv_img_set_src 刷新。
+ * s_preview_dsc：LVGL 图像描述符，header 只初始化一次，data 每帧更新。
+ * s_preview_buf：PSRAM 缓冲（camera_ctrl 在此原地 JPEG 解码），~150KB。
+ */
 static lv_obj_t    *s_img_preview  = NULL;
 static lv_img_dsc_t s_preview_dsc;
-static uint8_t     *s_preview_buf  = NULL;  /**< PSRAM 预览缓冲（ctrl 使用）*/
+static uint8_t     *s_preview_buf  = NULL;  /**< PSRAM 预览缓冲，由 camera_ctrl 填充 */
 
-/* 控件 */
-static lv_obj_t *s_lbl_rec_status    = NULL;  /**< REC 计时标签（右上角）*/
-static lv_obj_t *s_lbl_cam_status    = NULL;  /**< 拍照结果提示（快门上方）*/
-static lv_obj_t *s_btn_record        = NULL;  /**< 录制按钮 */
-static lv_obj_t *s_lbl_rec_icon      = NULL;  /**< 录制按钮图标 */
-static lv_obj_t *s_btn_shutter       = NULL;  /**< 快门按钮 */
-static lv_obj_t *s_album_obj         = NULL;  /**< 相册弹出层（可选）*/
-static lv_obj_t *s_btn_face_detect   = NULL;  /**< 人脸识别开关按钮 */
+/* ——— 控件 ——— */
+static lv_obj_t *s_lbl_rec_status    = NULL;  /**< "● REC HH:MM:SS" 计时标签（右上角，录制时可见）*/
+static lv_obj_t *s_lbl_cam_status    = NULL;  /**< 拍照结果提示（如"已保存 001.jpg"，2s后清空）*/
+static lv_obj_t *s_btn_record        = NULL;  /**< 录制按钮（深红色圆形）*/
+static lv_obj_t *s_lbl_rec_icon      = NULL;  /**< 录制按钮图标（VIDEO→STOP 切换）*/
+static lv_obj_t *s_btn_shutter       = NULL;  /**< 快门按钮（白色圆形，录制时禁用）*/
+static lv_obj_t *s_album_obj         = NULL;  /**< 相册全屏浮层（打开时叠加在预览之上）*/
+static lv_obj_t *s_btn_face_detect   = NULL;  /**< 人脸识别开关（右上角，绿=开/灰=关）*/
 
-/* 照片查看器 */
-static lv_obj_t    *s_photo_viewer    = NULL;  /**< 照片查看器容器 */
-static uint8_t     *s_photo_rgb_buf   = NULL;  /**< JPEG 解码 RGB 缓冲 */
-static lv_img_dsc_t s_photo_img_dsc;           /**< LVGL 图像描述符 */
-static char         s_photo_path[64];           /**< 待打开的照片路径 */
+/* ——— 照片查看器 ——— */
+/**
+ * s_photo_viewer：独立全屏容器（叠加在 lv_scr_act），显示解码后的 JPEG。
+ * s_photo_rgb_buf：PSRAM RGB565 解码输出缓冲（320×240×2），关闭查看器时 free。
+ * s_photo_img_dsc：照片 LVGL 图像描述符（w/h 由 esp_jpeg_decode 输出决定）。
+ * s_photo_path：待打开照片路径（字符串），在 _task_view_photo 任务中使用。
+ */
+static lv_obj_t    *s_photo_viewer    = NULL;
+static uint8_t     *s_photo_rgb_buf   = NULL;
+static lv_img_dsc_t s_photo_img_dsc;
+static char         s_photo_path[64];
 
-/* 视频播放器控件 */
+/* ——— 视频播放器 ——— */
+/**
+ * s_vid_viewer：视频播放全屏容器（同样叠加在 lv_scr_act）。
+ * s_vid_img：视频帧显示的 lv_img 对象（每帧由 CAMERA_EVT_VID_FRAME 更新）。
+ * s_vid_img_dsc：视频帧图像描述符（data 指向 camera_ctrl 的解码输出缓冲）。
+ * s_vid_slider：进度条（0..1000），CAMERA_EVT_VID_PROGRESS 更新它。
+ * s_vid_vol_popup：临时音量提示标签（调音后短暂显示）。
+ */
 static lv_obj_t    *s_vid_viewer    = NULL;
 static lv_obj_t    *s_vid_img       = NULL;
 static lv_img_dsc_t s_vid_img_dsc;
 static lv_obj_t    *s_vid_slider    = NULL;
 static lv_obj_t    *s_vid_vol_popup = NULL;
 
-/* 定时器 */
+/** 拍照提示自动清除定时器（2000ms 后清空 s_lbl_cam_status 文本）*/
 static lv_timer_t *s_cam_status_timer = NULL;
 
 /* ================================================================
- *  前向声明（内部按钮回调需在上层注册 ctrl 回调之后才真正工作）
+ *  前向声明（内部函数之间相互调用）
+ *
+ *  _camera_event_handler 在 camera_ctrl_init 时注册，是 View 层与
+ *  Controller 层的唯一接口，由 camera_ctrl 保证在 LVGL 上下文中调用。
  * ================================================================ */
 static void _camera_event_handler(camera_event_t event, void *param);
 
@@ -83,7 +133,9 @@ static void _camera_event_handler(camera_event_t event, void *param);
  * ================================================================ */
 
 /**
- * @brief "无 SD 卡"弹出提示（LVGL 上下文，安全直接调用）
+ * @brief 无 SD 卡弹出框的"确认"按钮回调：删除弹出框本身
+ *
+ * lv_event_get_user_data 传入的是 popup 对象指针（在创建按钮时传入）。
  */
 static void _popup_confirm_cb(lv_event_t *e)
 {
@@ -91,6 +143,12 @@ static void _popup_confirm_cb(lv_event_t *e)
     lv_obj_del(popup);
 }
 
+/**
+ * @brief 显示"未插入内存卡"弹出框（快门/录制时若无 SD 卡则调用）
+ *
+ * 弹出框叠加在 s_root_obj 之上（不阻断预览，仅提示）。
+ * 使用深色半透明背景（#333333），符合摄像头应用风格。
+ */
 static void _show_no_sdcard_popup(void)
 {
     if (s_root_obj == NULL) { return; }
@@ -113,6 +171,7 @@ static void _show_no_sdcard_popup(void)
     lv_obj_align(btn_ok, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_bg_color(btn_ok, lv_color_hex(0x0078d7), 0);
     lv_obj_set_style_border_width(btn_ok, 0, 0);
+    /* 将 popup 指针通过 user_data 传给按钮回调，避免使用全局变量 */
     lv_obj_add_event_cb(btn_ok, _popup_confirm_cb, LV_EVENT_CLICKED, popup);
 
     lv_obj_t *lbl_ok = lv_label_create(btn_ok);
@@ -123,7 +182,10 @@ static void _show_no_sdcard_popup(void)
 }
 
 /**
- * @brief 拍照状态 timer 到期后清空提示标签
+ * @brief 拍照状态标签自动清除定时器回调（2000ms 后触发）
+ *
+ * 清空拍照结果提示文字并自删（lv_timer_del(s_cam_status_timer)）。
+ * 使用 lv_timer_del 而非 lv_timer_pause，是因为此定时器仅需触发一次。
  */
 static void _cam_status_timer_cb(lv_timer_t *t)
 {
@@ -137,14 +199,33 @@ static void _cam_status_timer_cb(lv_timer_t *t)
 
 /* ================================================================
  *  LVGL 按钮回调
+ *
+ *  所有回调运行在 LVGL 任务上下文，可直接操作 LVGL 控件。
+ *  向 camera_ctrl 发出请求（非阻塞），实际 I/O 由 camera_ctrl 任务执行。
  * ================================================================ */
 
+/**
+ * @brief 快门按钮回调：向 ctrl 发出拍照请求（非阻塞）
+ *
+ * camera_ctrl_capture_request 将拍照事件放入 ctrl 任务队列，
+ * 真正的 JPEG 保存在 ctrl 任务（Core1）中执行，不阻塞 UI。
+ */
 static void _btn_shutter_cb(lv_event_t *e)
 {
     (void)e;
     camera_ctrl_capture_request();
 }
 
+/**
+ * @brief 录制按钮回调：启动或停止视频录制
+ *
+ * 状态机：
+ *   CAMERA_REC_IDLE      → camera_ctrl_rec_start()      → RECORDING
+ *   CAMERA_REC_RECORDING → camera_ctrl_rec_stop_request() → 按钮先 DISABLED
+ *                          等 CAMERA_EVT_REC_STOPPED 后 UI 恢复 IDLE 状态
+ *
+ * 停止时先禁用按钮（LV_STATE_DISABLED），防止用户快速双击导致重复停止请求。
+ */
 static void _btn_record_cb(lv_event_t *e)
 {
     (void)e;
@@ -160,6 +241,20 @@ static void _btn_record_cb(lv_event_t *e)
     }
 }
 
+/**
+ * @brief 返回主界面按钮回调：安全地停止摄像头并销毁所有 UI
+ *
+ * 执行顺序（顺序不可颠倒）：
+ *   1. 若录制中，先请求停止（否则文件句柄未关会损坏录像文件）
+ *   2. camera_ctrl_preview_stop() → 停止 OV2640 DMA 传输，camera 任务退出
+ *   3. 清零所有控件指针（在 LVGL 上下文中是原子性的，camera 任务此时未运行）
+ *   4. lv_obj_del(s_root_obj) → 级联删除所有子控件
+ *   5. 清零全局状态（icon_in_obj=NULL, icon_flag=0）
+ *
+ * "先清零再删除"的原因：
+ *   camera 任务可能在 camera_ctrl_preview_stop 返回后才真正退出，
+ *   若有延迟事件仍到达 _camera_event_handler，NULL 检查会跳过，不会崩溃。
+ */
 static void _btn_camback_cb(lv_event_t *e)
 {
     (void)e;
@@ -167,7 +262,7 @@ static void _btn_camback_cb(lv_event_t *e)
     if (camera_ctrl_rec_get_state() == CAMERA_REC_RECORDING) {
         camera_ctrl_rec_stop_request();
     }
-    /* 通知 ctrl 停止预览 */
+    /* 通知 ctrl 停止预览（camera 任务停止投递帧事件）*/
     camera_ctrl_preview_stop();
     /*
      * 先将所有 UI 子对象指针清零，再删除根对象。
@@ -185,11 +280,11 @@ static void _btn_camback_cb(lv_event_t *e)
     s_btn_face_detect    = NULL;
 
     if (s_root_obj != NULL) {
-        lv_obj_del(s_root_obj);
+        lv_obj_del(s_root_obj); /* 级联删除所有子控件 */
         s_root_obj = NULL;
     }
     icon_in_obj = NULL;
-    icon_flag   = 0;
+    icon_flag   = 0; /* 恢复主界面状态 */
 }
 
 /**
@@ -220,17 +315,27 @@ static void _btn_face_detect_cb(lv_event_t *e)
 
 /* ---- 相册相关回调 ---- */
 
+/**
+ * @brief 关闭相册浮层
+ */
 static void _btn_album_close_cb(lv_event_t *e)
 {
     (void)e;
     if (s_album_obj != NULL) {
-        lv_obj_del(s_album_obj);
+        lv_obj_del(s_album_obj); /* 删除相册浮层及所有子控件 */
         s_album_obj = NULL;
     }
 }
 
 static void _build_album_list(lv_obj_t *list);
 
+/**
+ * @brief 打开相册浮层（全屏覆盖在预览之上）
+ *
+ * 相册浮层挂在 s_root_obj 之下（而非 lv_scr_act），这样：
+ *   - 关闭相册后预览继续在背景显示
+ *   - s_root_obj 被删除时相册也被级联删除
+ */
 static void _btn_album_open_cb(lv_event_t *e)
 {
     (void)e;
@@ -288,12 +393,24 @@ static void _btn_album_open_cb(lv_event_t *e)
 
 /* ---- 视频播放回调 ---- */
 
+/**
+ * @brief 退出视频播放回调：请求 camera_ctrl 停止视频任务
+ *
+ * 真正的 UI 删除在 CAMERA_EVT_VID_STOPPED 事件中进行（非此处），
+ * 确保视频任务已完全退出后再删除 LVGL 控件。
+ */
 static void _btn_vid_back_cb(lv_event_t *e)
 {
     (void)e;
     camera_ctrl_vid_stop_request();
 }
 
+/**
+ * @brief 视频音量减 10（最小 0）
+ *
+ * 调用 camera_ctrl_vid_set_volume 设置 ES8311 音量，
+ * 同时更新音量弹出标签（短暂显示）。
+ */
 static void _btn_vid_vol_minus_cb(lv_event_t *e)
 {
     (void)e;
@@ -304,10 +421,13 @@ static void _btn_vid_vol_minus_cb(lv_event_t *e)
         char buf[24];
         snprintf(buf, sizeof(buf), "音量: %d", (int)vol);
         lv_label_set_text(s_vid_vol_popup, buf);
-        lv_obj_clear_flag(s_vid_vol_popup, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_vid_vol_popup, LV_OBJ_FLAG_HIDDEN); /* 显示弹出提示 */
     }
 }
 
+/**
+ * @brief 视频音量加 10（最大 100）
+ */
 static void _btn_vid_vol_plus_cb(lv_event_t *e)
 {
     (void)e;
@@ -322,6 +442,11 @@ static void _btn_vid_vol_plus_cb(lv_event_t *e)
     }
 }
 
+/**
+ * @brief 视频进度条释放：拖动后跳转到指定帧
+ *
+ * val（0..1000）→ 按比例换算为帧号 tgt = total_frames × val / 1000
+ */
 static void _vid_progress_released_cb(lv_event_t *e)
 {
     (void)e;
@@ -335,6 +460,11 @@ static void _vid_progress_released_cb(lv_event_t *e)
 
 /* ================================================================
  *  相册：文件列表构建
+ *
+ *  扫描 /sdcard/picture 目录，将 JPG/JPEG 和 AVI 文件加入 lv_list：
+ *    - JPG  → lv_list + IMAGE 图标 → _album_photo_btn_cb
+ *    - AVI  → lv_list + VIDEO 图标 → _album_video_btn_cb
+ *  若无文件显示空提示标签。
  * ================================================================ */
 #include <sys/stat.h>
 #include <dirent.h>
@@ -382,6 +512,9 @@ static void _build_album_list(lv_obj_t *list)
 /* ---- 相册：打开视频播放器 ---- */
 static void _open_video_player(const char *filepath);
 
+/**
+ * @brief 相册列表中 AVI 视频按钮回调：构造完整路径后调用 _open_video_player
+ */
 static void _album_video_btn_cb(lv_event_t *e)
 {
     const char *file_name = lv_list_get_btn_text(lv_obj_get_parent(e->target), e->target);
@@ -391,11 +524,17 @@ static void _album_video_btn_cb(lv_event_t *e)
 }
 
 /* ---- 相册：关闭照片查看器 ---- */
+/**
+ * @brief 关闭照片查看器：释放 PSRAM RGB 缓冲并删除 LVGL 容器
+ *
+ * 必须先 free s_photo_rgb_buf 再 lv_obj_del（实际上 LVGL 只持有指针，
+ * 并不管理 data 所指的外部内存），顺序很重要。
+ */
 static void _btn_viewer_close_cb(lv_event_t *e)
 {
     (void)e;
     if (s_photo_rgb_buf != NULL) {
-        heap_caps_free(s_photo_rgb_buf);
+        heap_caps_free(s_photo_rgb_buf); /* 释放 PSRAM 解码缓冲 */
         s_photo_rgb_buf = NULL;
     }
     if (s_photo_viewer != NULL) {
@@ -404,7 +543,25 @@ static void _btn_viewer_close_cb(lv_event_t *e)
     }
 }
 
-/* ---- 相册：异步加载并显示照片（RTOS 任务）---- */
+/* ---- 相册：异步加载并显示照片（独立 FreeRTOS 任务）---- */
+/**
+ * @brief 照片加载任务（在单独 FreeRTOS 任务中运行）
+ *
+ * 设计原因：JPEG 文件可能达到数百 KB，fread + esp_jpeg_decode 耗时
+ * 数十到数百 ms，同步在 LVGL 任务执行会冻结整个 UI（屏幕无响应）。
+ * 因此放在独立任务（Core1，优先级 4）中异步执行：
+ *
+ * 步骤：
+ *   1. fopen + fread JPEG 文件到临时缓冲（PSRAM）
+ *   2. esp_jpeg_decode → 输出 RGB565 到 s_photo_rgb_buf（PSRAM）
+ *   3. lvgl_port_lock + lv_obj_create 构建照片查看器
+ *   4. vTaskDelete(NULL) 自删除
+ *
+ * 失败时跳转 _cleanup_no_buf，显示加载失败提示。
+ *
+ * swap_color_bytes=1：esp_jpeg 默认输出 RGB565 大端，LVGL 需要小端，
+ * 此标志使解码器在输出时交换每个像素的高低字节。
+ */
 static void _task_view_photo(void *arg)
 {
     ESP_LOGI(TAG, "Loading photo: %s", s_photo_path);
@@ -527,6 +684,9 @@ _cleanup_no_buf:
 }
 
 /* ---- 相册：打开照片 ---- */
+/**
+ * @brief 相册列表中照片按钮回调：记录路径并启动异步加载任务
+ */
 static void _album_photo_btn_cb(lv_event_t *e)
 {
     const char *file_name = lv_list_get_btn_text(lv_obj_get_parent(e->target), e->target);
@@ -537,6 +697,15 @@ static void _album_photo_btn_cb(lv_event_t *e)
 }
 
 /* ---- 视频播放：创建播放器 UI ---- */
+/**
+ * @brief 创建视频播放器 UI 并启动 camera_ctrl 视频播放任务
+ *
+ * 视频帧由 CAMERA_EVT_VID_FRAME 事件更新（每帧调用 lv_img_set_src）。
+ * 进度由 CAMERA_EVT_VID_PROGRESS 事件更新（0..1000 映射到 lv_slider）。
+ * 播放结束时 CAMERA_EVT_VID_STOPPED 触发 lv_obj_del 关闭播放器。
+ *
+ * @param filepath 视频文件完整路径（如 "/sdcard/picture/001.avi"）
+ */
 static void _open_video_player(const char *filepath)
 {
     /* 分配解码双缓冲（在 camera_ctrl_init 时已分配，此处直接使用） */
@@ -654,42 +823,54 @@ static void _open_video_player(const char *filepath)
 
 /* ================================================================
  *  ctrl 事件回调（在 LVGL 上下文执行，可安全操作控件）
+ *
+ *  _camera_event_handler 是 camera_ctrl 层与 View 层唯一的接口。
+ *  camera_ctrl 内部保证所有事件在 LVGL 锁保护下回调（通过 lv_async_call
+ *  或直接在 LVGL 任务中调用），因此此函数内可直接调用 LVGL API。
+ *
+ *  所有指针判 NULL 是防御性编程：退出摄像头时先清零指针，
+ *  再删除控件，防止在指针清零后才到达的延迟事件导致崩溃。
  * ================================================================ */
 static void _camera_event_handler(camera_event_t event, void *param)
 {
     switch (event) {
 
-    /* ---- 摄像头预览帧（仅更新预览区）---- */
+    /* ---- 摄像头预览帧（每帧更新预览图）---- */
     case CAMERA_EVT_PREVIEW_FRAME:
+        /* param 指向 camera_ctrl 已解码好的 RGB565 缓冲（即 s_preview_buf）*/
         if (s_img_preview != NULL && param != NULL) {
-            s_preview_dsc.data = (uint8_t *)param;
-            lv_img_set_src(s_img_preview, &s_preview_dsc);
+            s_preview_dsc.data = (uint8_t *)param; /* 更新图像描述符的数据指针 */
+            lv_img_set_src(s_img_preview, &s_preview_dsc); /* 触发 LVGL 重绘 */
         }
         break;
 
-    /* ---- 解码视频帧（仅更新视频播放器）---- */
+    /* ---- 视频帧（更新视频播放器的帧显示）---- */
     case CAMERA_EVT_VID_FRAME:
+        /* 同上，data 指向 camera_ctrl 的帧缓存 */
         if (s_vid_viewer != NULL && s_vid_img != NULL && param != NULL) {
             s_vid_img_dsc.data = (uint8_t *)param;
             lv_img_set_src(s_vid_img, &s_vid_img_dsc);
         }
         break;
 
-    /* ---- 拍照结果 ---- */
+    /* ---- 拍照成功：显示文件名 2s ---- */
     case CAMERA_EVT_CAPTURE_OK:
         if (s_lbl_cam_status != NULL && param != NULL) {
             lv_label_set_text_fmt(s_lbl_cam_status, "已保存 %s", (const char *)param);
+            /* 若已有定时器则先删除，避免定时器回调累积 */
             if (s_cam_status_timer != NULL) { lv_timer_del(s_cam_status_timer); }
             s_cam_status_timer = lv_timer_create(_cam_status_timer_cb, 2000, NULL);
         }
         break;
 
+    /* ---- 拍照处理中（SD 卡写入尚未完成）---- */
     case CAMERA_EVT_CAPTURE_FAIL:
         if (s_lbl_cam_status != NULL) {
             lv_label_set_text(s_lbl_cam_status, "正在保存...");
         }
         break;
 
+    /* ---- 无 SD 卡：弹窗提示 ---- */
     case CAMERA_EVT_NO_SDCARD:
         _show_no_sdcard_popup();
         if (s_lbl_cam_status != NULL) {
@@ -697,16 +878,16 @@ static void _camera_event_handler(camera_event_t event, void *param)
         }
         break;
 
-    /* ---- 录制状态 ---- */
+    /* ---- 录制开始：按钮变红+STOP图标，快门禁用，显示计时标签 ---- */
     case CAMERA_EVT_REC_STARTED:
         if (s_btn_record != NULL) {
             lv_obj_set_style_bg_color(s_btn_record, lv_color_hex(0xff4444), LV_PART_MAIN);
         }
         if (s_lbl_rec_icon != NULL) {
-            lv_label_set_text(s_lbl_rec_icon, LV_SYMBOL_STOP);
+            lv_label_set_text(s_lbl_rec_icon, LV_SYMBOL_STOP); /* VIDEO → STOP */
         }
         if (s_btn_shutter != NULL) {
-            lv_obj_add_state(s_btn_shutter, LV_STATE_DISABLED);
+            lv_obj_add_state(s_btn_shutter, LV_STATE_DISABLED); /* 录制中禁止拍照 */
         }
         if (s_lbl_rec_status != NULL) {
             lv_label_set_text(s_lbl_rec_status, "● REC 00:00:00");
@@ -714,6 +895,7 @@ static void _camera_event_handler(camera_event_t event, void *param)
         }
         break;
 
+    /* ---- 录制计时 tick（每秒）：更新 HH:MM:SS 计时标签 ---- */
     case CAMERA_EVT_REC_TICK:
         if (s_lbl_rec_status != NULL && param != NULL) {
             uint32_t elapsed_s = *(uint32_t *)param;
@@ -726,23 +908,24 @@ static void _camera_event_handler(camera_event_t event, void *param)
         }
         break;
 
+    /* ---- 录制停止：恢复按钮状态，隐藏计时标签 ---- */
     case CAMERA_EVT_REC_STOPPED:
         if (s_lbl_rec_status != NULL) {
             lv_obj_add_flag(s_lbl_rec_status, LV_OBJ_FLAG_HIDDEN);
         }
         if (s_btn_record != NULL) {
             lv_obj_set_style_bg_color(s_btn_record, lv_color_hex(0xcc0000), LV_PART_MAIN);
-            lv_obj_clear_state(s_btn_record, LV_STATE_DISABLED);
+            lv_obj_clear_state(s_btn_record, LV_STATE_DISABLED); /* 解除录制按钮禁用 */
         }
         if (s_lbl_rec_icon != NULL) {
-            lv_label_set_text(s_lbl_rec_icon, LV_SYMBOL_VIDEO);
+            lv_label_set_text(s_lbl_rec_icon, LV_SYMBOL_VIDEO); /* 恢复 VIDEO 图标 */
         }
         if (s_btn_shutter != NULL) {
-            lv_obj_clear_state(s_btn_shutter, LV_STATE_DISABLED);
+            lv_obj_clear_state(s_btn_shutter, LV_STATE_DISABLED); /* 拍照按钮恢复可用 */
         }
         break;
 
-    /* ---- 视频播放进度 ---- */
+    /* ---- 视频播放进度（0..1000）---- */
     case CAMERA_EVT_VID_PROGRESS:
         if (s_vid_slider != NULL && param != NULL) {
             int32_t prog = (int32_t)(*(uint32_t *)param);
@@ -750,7 +933,7 @@ static void _camera_event_handler(camera_event_t event, void *param)
         }
         break;
 
-    /* ---- 视频播放结束 ---- */
+    /* ---- 视频播放结束：删除播放器容器 ---- */
     case CAMERA_EVT_VID_STOPPED:
         if (s_vid_viewer != NULL) {
             lv_obj_del(s_vid_viewer);
@@ -768,13 +951,23 @@ static void _camera_event_handler(camera_event_t event, void *param)
 
 /* ================================================================
  *  公共 API：进入摄像头应用
+ *
+ *  初始化顺序：
+ *    1. 为 s_preview_buf 申请 PSRAM（~150KB），仅第一次申请
+ *    2. 初始化 s_preview_dsc 图像描述符（header 固定，data 每帧更新）
+ *    3. camera_ctrl_init（启动摄像头任务，注册事件回调）
+ *    4. 构建 LVGL UI（s_root_obj, s_img_preview, 按钮等）
+ *    5. camera_ctrl_preview_start（开始采集帧，data 写入 s_preview_buf）
+ *
+ *  icon_flag = 4：标识当前打开的是摄像头模块（主界面通过此值路由 AI 指令）
  * ================================================================ */
 void view_camera_show(lv_event_t *e)
 {
     (void)e;
     ESP_LOGI(TAG, "Entering camera view");
 
-    /* 分配预览缓冲（PSRAM，150KB） */
+    /* 分配预览缓冲（PSRAM，320×240×2 ≈ 150KB）
+     * MALLOC_CAP_SPIRAM 强制从外部 PSRAM 分配，避免占用宝贵的内部 DRAM */
     if (s_preview_buf == NULL) {
         s_preview_buf = heap_caps_malloc(
             (size_t)(VIEW_SCREEN_W * VIEW_SCREEN_H * 2), MALLOC_CAP_SPIRAM);
@@ -784,7 +977,8 @@ void view_camera_show(lv_event_t *e)
         }
     }
 
-    /* 初始化预览图像描述符 */
+    /* 初始化预览图像描述符（LV_IMG_CF_TRUE_COLOR = RGB565，LVGL 默认色彩格式）
+     * data 此处指向空缓冲，待 camera_ctrl_preview_start 后每帧更新 */
     s_preview_dsc.header.cf          = LV_IMG_CF_TRUE_COLOR;
     s_preview_dsc.header.always_zero = 0;
     s_preview_dsc.header.reserved    = 0;
@@ -793,7 +987,7 @@ void view_camera_show(lv_event_t *e)
     s_preview_dsc.data_size          = (uint32_t)(VIEW_SCREEN_W * VIEW_SCREEN_H * 2);
     s_preview_dsc.data               = s_preview_buf;
 
-    /* 初始化 ctrl 层 */
+    /* 初始化 ctrl 层（启动 OV2640 初始化，创建摄像头任务，注册事件回调）*/
     if (camera_ctrl_init(_camera_event_handler) != ESP_OK) {
         ESP_LOGE(TAG, "camera_ctrl_init failed");
         heap_caps_free(s_preview_buf);
@@ -801,7 +995,8 @@ void view_camera_show(lv_event_t *e)
         return;
     }
 
-    /* ---- 构建 UI ---- */
+    /* ---- 构建 UI ----
+     * s_root_style 使用 static，避免栈上分配导致的样式悬空指针问题 */
     static lv_style_t s_root_style;
     lv_style_init(&s_root_style);
     lv_style_set_radius(&s_root_style, 10);
@@ -814,8 +1009,8 @@ void view_camera_show(lv_event_t *e)
 
     s_root_obj = lv_obj_create(lv_scr_act());
     lv_obj_add_style(s_root_obj, &s_root_style, 0);
-    icon_in_obj = s_root_obj;
-    icon_flag   = 4;
+    icon_in_obj = s_root_obj;  /* 注册为全局根对象，供 app_ui_common.c 路由 */
+    icon_flag   = 4;           /* 4 = 摄像头模块（主界面图标枚举）*/
 
     /* 预览图（全屏背景） */
     s_img_preview = lv_img_create(s_root_obj);
@@ -939,7 +1134,7 @@ void view_camera_show(lv_event_t *e)
     lv_obj_set_style_text_color(lbl_face, lv_color_hex(0xffffff), 0);
     lv_obj_align(lbl_face, LV_ALIGN_CENTER, 0, 0);
 
-    /* 启动预览任务 */
+    /* 启动摄像头预览任务（OV2640 开始输出 JPEG 帧，ctrl 解码后通过回调推送到 View）*/
     camera_ctrl_preview_start(s_preview_buf);
 
     ESP_LOGI(TAG, "Camera view built OK");

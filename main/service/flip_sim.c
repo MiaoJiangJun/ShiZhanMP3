@@ -8,6 +8,78 @@
  * CFL 自适应子步：每帧根据 vmax 动态拆分为 1~FLIP_MAX_SUBSTEPS 子步，
  * 确保每子步 CFL < FLIP_CFL_MAX，防止速度场发散爆炸。
  */
+/* ================================================================
+ * FLIP 流体模拟算法总览
+ * ================================================================
+ *
+ * FLIP = Fluid Implicit Particle（粒子-网格混合方法）
+ * 算法起源：Brackbill & Ruppel 1986，游戏/动画仿真广泛使用。
+ *
+ * 基本思想：
+ *   - 粒子（Particle）负责携带规质量（位置、速度），不产生数字扩散
+ *   - 网格（MAC Grid）负责求解不可压缩条件（压力泊松方程）
+ *   - 每帧交替执行 P2G 和 G2P 速度传输
+ *
+ * MAC 网格（Marker-And-Cell Staggered Grid）交错网格：
+ *   - u（水平速度）存在单元格左边界
+ *   - v（垂直速度）存在单元格下边界
+ *   这种布局使散度计算自然对称，避免奇偶振荡。
+ *
+ * 每帧 6 个算法步骤（在 flip_substep 中执行）：
+ *
+ *   步骤 1：integrate_particles()
+ *     粒子受重力加速，欧拉积分更新位置和速度：
+ *       vel += gravity * dt
+ *       pos += vel * dt
+ *
+ *   步骤 2：push_particles_apart()
+ *     粒子间距分离，防止重叠。算法：
+ *       构建粒子网格桶（签到单元格）方便随机访问邻域
+ *       对每对邻近粒子：若距离 < 2r 则沿连线方向推开
+ *       迭代 push_iters 次（默认 2）
+ *
+ *   步骤 3：handle_particle_collisions()
+ *     边界碰撞处理：粒子超出容器范围时，
+ *       将位置首先限制在内，水平方向速度反向，
+ *       高度方向非弹性（容器下填满）
+ *
+ *   步骤 4：transfer_velocities(to_grid=1)  P2G
+ *     粒子速度 → 网格（皮塔丹式表面内插提权重）：
+ *       标记 cell_type：AIR / FLUID / SOLID
+ *       对每个粒子：计算双线性中点权重 w0~w3，
+ *         u[nr] += vel_x * w;  du[nr] += w;
+ *       语义：席权平均到网格点
+ *
+ *   步骤 5：solve_incompressibility()
+ *     压力泊松方程求解（Gauss-Seidel + over-relaxation）：
+ *       对每个 FLUID 单元格：
+ *         div = (u[right]-u[center]) + (v[top]-v[center])   初散度
+ *         d = sum(s[neighbor])                              有效邻居数
+ *         压力平衡量：p[c] += overrelaxation * div / d
+ *         将 div 均分到隐式方程负  divergence
+ *       迭代 pressure_iters 次（默认 10）
+ *
+ *   步骤 6：transfer_velocities(to_grid=0)  G2P
+ *     网格速度 → 粒子（FLIP/PIC 混合策略）：
+ *       PIC  粗率但有隐上断：vel = grid_updated
+ *       FLIP 简洁但容易发散：vel += delta_grid_vel
+ *       混合：vel = (1-flip_ratio) * PIC + flip_ratio * FLIP
+ *       flip_ratio 典型值 0.97（大部分 FLIP + 少量 PIC 阻尼）
+ *
+ *   步骤 7：限幅阻尼
+ *     vel *= 0.97（阻尼系数），并将速度大小限制在 v_max=6 m/s 内。
+ *
+ * CFL 自适应子步梯度：
+ *   n_subs = ceil((vmax + |g|*dt) * dt / (CFL_MAX * h))
+ *   n_subs = min(n_subs, FLIP_MAX_SUBSTEPS)
+ *   dt_sub = dt / n_subs
+ *   对每个子步执行上述 7 个步骤
+ *
+ * PSRAM 分配说明：
+ *   所有大型数组（u/v/cell_type/particle_pos/particle_vel 等）均分配在
+ *   PSRAM 中（MALLOC_CAP_SPIRAM），避免占用 520KB 内部 DRAM。
+ *   粗统计：典型 60x60 网格 + 1000 粒子 ≈ 200 KB PSRAM。
+ * ================================================================ */
 #include "flip_sim.h"
 #include "esp_heap_caps.h"
 #include <math.h>
@@ -122,7 +194,9 @@ static int alloc_i32(int32_t** p, int count) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 粒子积分                                                             */
+/* 粒子积分（步骤 1）                                                   */
+/* 欧拉法：vel += g*dt, pos += vel*dt                                  */
+/* 重力动态梯度 (gx, gy) 均乘以 dt 后加到每个粒子速度分量。             */
 /* ------------------------------------------------------------------ */
 static void integrate_particles(int n, float* pos, float* vel, float dt, float gx, float gy) {
     const float dgx = gx * dt;
@@ -136,7 +210,9 @@ static void integrate_particles(int n, float* pos, float* vel, float dt, float g
 }
 
 /* ------------------------------------------------------------------ */
-/* 粒子间距分离                                                         */
+/* 粒子间距分离（步骤 2）                                               */
+/* 算法：网格桶排序加速邻域查询，对 dist < 2r 的粒子对沿连线推开。    */
+/* 迭代 num_iters 次（次数越多粒子越规则，负载越重）。                 */
 /* ------------------------------------------------------------------ */
 static void push_particles_apart(int num_particles, float* pos,
                                  float particle_radius, float p_inv_spacing,
@@ -302,7 +378,12 @@ static float calculate_rest_density(int f_num_cells, const int32_t* cell_type,
 }
 
 /* ------------------------------------------------------------------ */
-/* 速度传输（粒子↔网格）                                               */
+/* 速度传输（步骤 4 P2G 和 步骤 6 G2P）                               */
+/* to_grid=1: 将粒子速度按双线性权重拥挤到网格（P2G）。               */
+/* to_grid=0: 用 FLIP/PIC 混合策略从网格速度更新粒子（G2P）。        */
+/*   PIC 路径：vel = grid_updated（有隐式阻尼）                       */
+/*   FLIP 路径：vel += grid_delta（无隐式阻尼，即增量传输）           */
+/*   混合公式：vel = (1-r)*PIC + r*FLIP  (r=flip_ratio≈0.97)       */
 /* ------------------------------------------------------------------ */
 static void transfer_velocities(int to_grid, float flip_ratio,
                                 int num_particles, float* pos, float* vel,
@@ -431,7 +512,12 @@ static void transfer_velocities(int to_grid, float flip_ratio,
 }
 
 /* ------------------------------------------------------------------ */
-/* 不可压缩求解                                                         */
+/* 不可压缩求解（步骤 5）                                              */
+/* Gauss-Seidel 迭代求解压力泊松方程（离散 Poisson）。                */
+/* over_relaxation > 1 加速收敛（常用 1.5 ~ 1.9）。                  */
+/* compensate_drift：开启则利用局部粒子密度补偿散度偏差。             */
+/* 所有单元格类型为 AIR 或 SOLID 的跳过；                            */
+/* 完成后 u/v 网格满足无散条件。                                      */
 /* ------------------------------------------------------------------ */
 static void solve_incompressibility(
     int num_iters, float dt, float over_relaxation, int compensate_drift,

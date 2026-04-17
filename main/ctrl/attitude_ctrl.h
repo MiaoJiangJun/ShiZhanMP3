@@ -1,6 +1,24 @@
 /**
  * @file attitude_ctrl.h
  * @brief 姿态传感器控制层（QMI8658），不依赖 LVGL。
+ *
+ * ## 模块职责
+ * 封装 QMI8658 六轴传感器的倾角读取，对上层提供两类接口：
+ *   1. **事件驱动定时更新**：`attitude_ctrl_start()` 启动后每 200 ms 触发一次
+ *      `ATTITUDE_EVT_DATA` 回调，数据在 LVGL 任务上下文中安全可用。
+ *   2. **主动采样**：`attitude_ctrl_get_grav()` 在任意任务中实时读取重力分量，
+ *      内部经过异常帧过滤 + EMA 低通平滑处理，适合作为物理仿真的输入。
+ *
+ * ## 线程模型
+ * ```
+ *  Core-1 init_task ──初始化完成──► lv_timer_create(200ms)
+ *                                        │
+ *                                  LVGL 任务  ─► s_timer_cb ─► 回调上层
+ *  任意任务 ──────────────────────────────────► attitude_ctrl_get_grav()
+ * ```
+ *
+ * @note `attitude_ctrl_stop()` 必须在持有 LVGL 锁时（或 LVGL 任务内）调用，
+ *       因为它会删除 LVGL 定时器。
  */
 #pragma once
 

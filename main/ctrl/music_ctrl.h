@@ -1,6 +1,31 @@
 /**
  * @file music_ctrl.h
  * @brief 音乐播放控制层，封装 audio_player 库与 SD 卡文件扫描，不依赖 LVGL。
+ *
+ * ## 模块职责
+ * 本模块是音乐播放功能的唯一 Controller：
+ *   - 扫描 SD 卡目录中的 .mp3 文件，维护内部文件列表
+ *   - 封装 `audio_player` 库（播放/暂停/恢复/切换/seek）
+ *   - 通过 `music_cb_t` 事件回调（lv_async_call）将状态变化通知 LVGL 层
+ *   - 提供 PCM 钩子接口，供 View 层 FFT 频谱图实时采集原始音频数据
+ *
+ * ## 线程模型
+ * ```
+ *  audio_player 内部任务（Core-1）
+ *    ├─► s_write_fn()   → I2S 输出 + s_pcm_written 计数 + PCM 钩子
+ *    ├─► s_clk_fn()     → 采样率/位深/声道数配置
+ *    └─► s_audio_player_cb() → IDLE → 切换下一首
+ *                                     └─ lv_async_call(s_async_track_changed)
+ *
+ *  LVGL 任务（事件回调在此执行，可直接操作 UI）
+ *    └─► music_cb_t(MUSIC_EVT_TRACK_CHANGED, &new_index)
+ *        music_cb_t(MUSIC_EVT_PLAYING / MUSIC_EVT_PAUSED)
+ * ```
+ *
+ * ## Seek 原理（简述）
+ * `music_ctrl_seek(0-1000)` 基于文件大小比例估算字节偏移，
+ * 跳过 ID3v2 标签，然后用 MP3 帧头同步字算法对齐到最近合法帧头。
+ * 详细说明见 music_ctrl.c 中的算法注释块。
  */
 #pragma once
 

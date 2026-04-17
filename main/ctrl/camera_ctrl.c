@@ -3,12 +3,89 @@
  * @brief 摄像头控制层实现
  *
  * 负责：
- *  - 摄像头预览帧抓取（task_process_camera）
+ *  - 摄像头预览帧抓取（_task_process_camera）
  *  - 拍照保存（JPEG 编码 + SD 写入）
  *  - AVI 视频录制：音频采集任务、写入任务、三缓冲协调
  *  - AVI 视频播放：MJPEG 解码任务、音频输出任务
  *
- * 本层不调用任何 LVGL API，UI 刷新均通过 lv_async_call() 派发给 View 层。
+ * ## 录制系统总体设计
+ * ```
+ * ┌─────────────────────────────────────────────────────────┐
+ * │            AVI 录制三缓冲生产者-消费者架构               │
+ * │                                                         │
+ * │  预览任务（Core-1）                                      │
+ * │    ├─ xQueueReceive(free_queue, 0)  非阻塞取空闲槽       │
+ * │    ├─ memcpy(s_rec_bufs[idx], frame->buf)               │
+ * │    └─ xQueueSend(ready_queue, idx) 推送给写入任务        │
+ * │                                                         │
+ * │  写入任务（Core-1）                                      │
+ * │    ├─ xQueueReceive(ready_queue, portMAX_DELAY) 阻塞等待 │
+ * │    ├─ frame2jpg() JPEG 压缩                             │
+ * │    ├─ avi_service_append_video()                        │
+ * │    ├─ 从 StreamBuffer 排空积压音频                       │
+ * │    └─ xQueueSend(free_queue, idx) 归还空闲槽             │
+ * │                                                         │
+ * │  音频任务（Core-0）                                      │
+ * │    ├─ bsp_get_feed_data() 读 4 声道 PCM                 │
+ * │    ├─ 提取 CH0+CH1（丢弃 CH2/CH3）                      │
+ * │    └─ xStreamBufferSend(audio_stream_buf, 0)            │
+ * │         timeout=0：满则丢弃，保证不阻塞预览帧            │
+ * └─────────────────────────────────────────────────────────┘
+ *
+ * 队列深度 = REC_BUF_COUNT = 3，任何时刻：
+ *   free_queue + ready_queue + 写入任务手中 = 3（不变量）
+ * ```
+ *
+ * ## 音频4通道→双声道降混
+ * ```
+ * bsp_get_feed_data 返回 4 声道交织 PCM：
+ *   [CH0 CH1 CH2 CH3] [CH0 CH1 CH2 CH3] ...
+ * 只取 CH0（左）和 CH1（右），跳过 CH2/CH3：
+ *   for i in range(AUDIO_BUF_FRAMES):
+ *     stereo[2i  ] = raw4ch[4i  ]   // 左声道
+ *     stereo[2i+1] = raw4ch[4i+1]   // 右声道
+ * AVI 音频以立体声格式写入。
+ * ```
+ *
+ * ## 人脸识别跳帧策略
+ * ```
+ * AI_SKIP_FRAMES = 3（每 3 帧执行一次完整推理）
+ *
+ * frame 0: face_detect_run()         → 推理+绘框+缓存结果
+ * frame 1: face_detect_draw_last()   → 重绘上次缓存的框（不推理）
+ * frame 2: face_detect_draw_last()   → 重绘上次缓存的框
+ * frame 3: face_detect_run()         → 推理+绘框+更新缓存
+ * ...
+ *
+ * 优势：AI 推理耗时约 100-200ms，以 3:1 跳帧降低 CPU 占用，
+ *       而识别框仍以帧率刷新，视觉上无明显卡顿。
+ *       识别框仅绘制在 s_preview_buf 上，拍照/录制路径使用未标注的原始帧。
+ * ```
+ *
+ * ## MJPEG 视频播放设计
+ * ```
+ * _task_video_decode (Core-1):
+ *   ├─ 解析 AVI 头（帧率、帧数、音频采样率）
+ *   ├─ 读取 idx1 建立帧偏移查找表（供 Seek 使用）
+ *   ├─ 主解码循环：
+ *   │   ├─ 读 chunk 头（4字节 ckid + 4字节 size）
+ *   │   ├─ "00dc" → MJPEG 帧：malloc→fread→esp_jpeg_decode→通知View→free
+ *   │   │           贪婪读取紧随的 "01wb" 音频块推入 StreamBuffer
+ *   │   ├─ "01wb" → 直接推入 StreamBuffer（无解码，已是 PCM）
+ *   │   └─ "idx1" → 播放结束
+ *   └─ 帧率控制：每帧后等待至 deadline = tick + usec_per_frame/1000
+ *
+ * _task_video_audio (Core-0):
+ *   └─ xStreamBufferReceive(vid_audio_buf) → bsp_i2s_write
+ *      空时填充静音（防 I2S DMA 欠载爆音）
+ *
+ * 双缓冲 s_vid_rgb_buf[2]：
+ *   解码任务写入 back_idx，View 显示 front_idx（1-back_idx）
+ *   写完后 back_idx = 1 - back_idx 翻转
+ * ```
+ *
+ * 本层不调用任何 LVGL API，UI 刷新均通过 lv_async_call() 派发给 View 层
+ * 或在持有 lvgl_port_lock 时直接调用 s_event_cb。
  *
  * @author Team
  * @date 2026-04-09
@@ -38,10 +115,10 @@
  *  内部宏
  * ================================================================ */
 #define TAG               "camera_ctrl"
-#define REC_BUF_COUNT     3                   /**< 录制帧三缓冲数量 */
-#define AUDIO_BUF_FRAMES  256                 /**< bsp_get_feed_data 单次读取帧数 */
+#define REC_BUF_COUNT     3    /**< 录制帧三缓冲数量：预览任务写、写入任务读，空/就绪队列各1个 */
+#define AUDIO_BUF_FRAMES  256  /**< bsp_get_feed_data 单次读取帧数（4ch × 256 × 2B = 2KB） */
 #define AVI_VIDEO_DIR     SDCARD_PICTURE_DIR  /**< 视频/照片存储目录 */
-#define AI_SKIP_FRAMES    3                   /**< 人脸识别跳帧数：每 N 帧检测一次，降低 CPU 占用 */
+#define AI_SKIP_FRAMES    3    /**< 人脸识别跳帧数：每 N 帧推理一次，降低 CPU 占用约 67% */
 
 /* ================================================================
  *  内部事件通知结构体（堆分配，回调返回后释放）
@@ -119,10 +196,24 @@ static uint32_t      s_ai_frame_counter    = 0;      /**< 跳帧计数器 */
 
 /* ================================================================
  *  LVGL 异步通知辅助
- * ================================================================ */
+ * ================================================================ *
+ *
+ * 本模块所有异步事件的派发流程：
+ *   1. 任意 FreeRTOS 任务调用 _post_XXX()
+ *   2. heap_caps_malloc 分配 _evt_param_t（携带事件类型和数据）
+ *   3. lv_async_call(_dispatch_event, p) 将结构体推入 LVGL 队列
+ *   4. LVGL 任务在下次调度时执行 _dispatch_event
+ *      → s_event_cb(event, data) → View 层更新 UI
+ *      → heap_caps_free(p)  释放分配的结构体
+ *
+ * 注意：堆分配由投递方负责，_dispatch_event 负责释放，如分配失败
+ *       则事件静默丢弃（不崩溃，但 UI 不更新）。
+ */
 
 /**
- * @brief lv_async_call 回调：在 LVGL 上下文分发事件给 View
+ * @brief lv_async_call 回调：在 LVGL 任务上下文分发事件给 View 层。
+ *        根据事件类型从 p->data 中取出适当参数传给 s_event_cb。
+ * @param param 堆分配的 _evt_param_t*，本函数执行后释放。
  */
 static void _dispatch_event(void *param)
 {
@@ -197,6 +288,16 @@ static void _post_vid_progress(uint32_t progress)
 /* ================================================================
  *  JPEG 写入回调（用于拍照）
  * ================================================================ */
+
+/**
+ * @brief `frame2jpg_cb()` 的底层写回调，每次有 JPEG 数据块时被调用。
+ *        将数据块追加写入到拍照输出文件中。
+ * @param arg   传入的 FILE* 文件句柄
+ * @param index 当前块在 JPEG 流中的偏移（本函数忽略，顺序追加即可）
+ * @param data  JPEG 数据块指针
+ * @param len   数据块长度
+ * @return 实际写入字节数（供 frame2jpg_cb 判断是否成功）
+ */
 static size_t _jpg_write_cb(void *arg, size_t index, const void *data, size_t len)
 {
     (void)index;
@@ -205,8 +306,25 @@ static size_t _jpg_write_cb(void *arg, size_t index, const void *data, size_t le
 }
 
 /* ================================================================
- *  拍照（在 task_process_camera 同步调用）
+ *  拍照（在 _task_process_camera 同步调用，非独立任务）
  * ================================================================ */
+
+/**
+ * @brief 执行拍照：将当前摄像头帧 JPEG 编码后保存到 SD 卡。
+ *
+ * 执行流程：
+ *   1. _post_event(CAPTURE_FAIL)  — 先投递"失败"作为占位（异步到 LVGL 任务）
+ *                                    若后续成功则通过 _post_capture_ok 覆盖
+ *   2. SD 卡挂载检测与目录创建
+ *   3. 用计数器自增生成唯一文件名 picture_XXX.jpg（冲突时跳号）
+ *   4. frame2jpg_cb(frame, 80, _jpg_write_cb, fp) 边解码边写入文件
+ *      - quality=80：好的 JPEG 质量与文件大小的权衡点
+ *      - 流式写入避免在内存中保存完整 JPEG 缓冲（节省 PSRAM）
+ *   5. 保存成功 → _post_capture_ok(filename)
+ *
+ * @note 此函数在预览任务中同步调用（占用预览帧），期间录制处于挂起状态。
+ * @param frame  当前摄像头帧（借用，函数内部不释放）
+ */
 static void _do_capture(camera_fb_t *frame)
 {
     ESP_LOGI(TAG, "Capture: %dx%d len=%zu", frame->width, frame->height, frame->len);
@@ -264,6 +382,21 @@ static void _do_capture(camera_fb_t *frame)
 /* ================================================================
  *  录制：音频采集任务（Core 0，优先级 6）
  * ================================================================ */
+
+/**
+ * @brief 音频录制任务：从麦克风读取 4 声道 PCM，降混到立体声后推入 StreamBuffer。
+ *
+ * 工作流（循环，直到 s_rec_state != CAMERA_REC_RECORDING）：
+ *   1. bsp_get_feed_data(AUDIO_BUF_FRAMES) → 读取 4ch×256帧×2字节 = 2048字节
+ *   2. 降混：只取 CH0（左）和 CH1（右），s_stereo_buf[2i]=raw[4i], [2i+1]=raw[4i+1]
+ *   3. xStreamBufferSend(audio_stream_buf, timeout=0)：
+ *      - 成功：s_dbg_audio_ok++
+ *      - 失败（缓冲区满）：s_dbg_audio_fail++，丢弃该块（不阻塞）
+ *        这确保了音频采集不会阻塞视频预览帧率
+ *
+ * @note 运行于 Core-0，优先级 6（高于写入任务 Prio-4），
+ *       保证音频数据持续填入 StreamBuffer，不因 JPEG 压缩的非均匀延迟而断流。
+ */
 static void _task_audio_record(void *arg)
 {
     ESP_LOGI(TAG, "[AUDIO] task started on core %d", xPortGetCoreID());
@@ -314,6 +447,22 @@ static void _task_audio_record(void *arg)
  *  三缓冲方案：从 s_rec_ready_queue 取帧索引 → 编码写盘 → 归还 s_rec_free_queue
  *  哨兵值 0xFF 表示停止信号
  * ================================================================ */
+
+/**
+ * @brief AVI 视频/音频写入任务，持续从就绪队列取帧并写入 SD 卡。
+ *
+ * 循环逻辑：
+ *   1. xQueueReceive(ready_queue, portMAX_DELAY) — 阻塞等待预览任务填充
+ *   2. buf_idx == 0xFF → 哨兵信号，退出任务（此为 _finalize_recording 触发的终止）
+ *   3. frame2jpg(rec_bufs[buf_idx], quality=60) → JPEG 压缩到 jpg_buf
+ *   4. avi_service_append_video() 写入视频帧
+ *   5. 排空 StreamBuffer 中积压的音频数据（每次整 block_align 字节）
+ *      → avi_service_append_audio() 交织写入
+ *   6. xQueueSend(free_queue, buf_idx) → 归还空闲缓冲给预览任务
+ *
+ * @note JPEG quality=60（低于拍照的80），降低磁盘带宽占用，
+ *       录制帧率约 15fps，JPEG 单帧约 8-15 KB。
+ */
 static void _task_record_write(void *arg)
 {
     ESP_LOGI(TAG, "[WRITE] task started on core %d", xPortGetCoreID());
@@ -374,6 +523,22 @@ static void _task_record_write(void *arg)
 /* ================================================================
  *  录制收尾（在预览任务中调用）
  * ================================================================ */
+
+/**
+ * @brief 安全地停止所有录制相关任务并完成 AVI 文件收尾。
+ *
+ * 必须在预览任务（_task_process_camera）中调用，不可在外部任务中调用。
+ *
+ * 顺序：
+ *   1. 向 ready_queue 发送哨兵 0xFF → 等待写入任务处理完所有积压帧并退出
+ *   2. 删除 ready_queue 和 free_queue
+ *   3. 等待音频采集任务退出（捕获的音频流已停止）
+ *   4. 排空 StreamBuffer 中剩余的音频数据写入 AVI（防止末尾音频丢失）
+ *   5. avi_service_finalize() → 写 AVI movi 尺寸、帧数等尾部信息
+ *   6. s_rec_state = CAMERA_REC_IDLE + _post_event(REC_STOPPED)
+ *
+ * @note 此函数会阻塞直到写入任务完全退出，期间预览帧被暂停（图像冻结一帧）。
+ */
 static void _finalize_recording(void)
 {
     /* 步骤1：发哨兵，等写入任务处理完所有积压帧后退出 */
@@ -418,6 +583,19 @@ static void _finalize_recording(void)
 /* ================================================================
  *  视频播放：音频输出任务（Core 0，优先级 6）
  * ================================================================ */
+
+/**
+ * @brief 视频播放音频输出任务，持续从 s_vid_audio_buf 读取 PCM 并送 I2S。
+ *
+ * 工作流（直到 s_vid_state == CAMERA_VID_STOPPING）：
+ *   - 暂停状态：vTaskDelay(20ms) 等待
+ *   - xStreamBufferReceive(4096B, 20ms 超时)：
+ *     - 有数据 → bsp_i2s_write()
+ *     - 无数据 → 填充 256 字节静音（防 I2S DMA 欠载时产生爆音）
+ *
+ * @note 预缓冲：启动时先 vTaskDelay(200ms)，等解码任务先行填入足够数据，
+ *       避免解码还没追上就开始播放导致的断续感。
+ */
 static void _task_video_audio(void *arg)
 {
     uint8_t *chunk = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -463,6 +641,33 @@ static void _task_video_audio(void *arg)
 /* ================================================================
  *  视频播放：MJPEG 解码 + AVI 播放主任务（Core 1，优先级 5）
  * ================================================================ */
+
+/**
+ * @brief AVI 视频解码与播放主任务。
+ *
+ * 初始化阶段：
+ *   1. 解析 AVI 主头（帧率 usec_per_frame、总帧数、音频采样率）
+ *   2. 读取 idx1 块建立帧偏移查找表 s_vid_frame_offsets[]
+ *      - idx1 是 AVI 标准的帧索引，每条 16 字节：ckid(4) + flags(4) + offset(4) + size(4)
+ *      - 只记录视频帧 "00dc" 的偏移，音频帧 "01wb" 依序随视频帧出现
+ *      - 此查找表用于 Seek：将百分比转换成帧序号→再得到文件偏移
+ *   3. 配置音频 codec 采样率、创建 64KB PSRAM StreamBuffer
+ *   4. 启动 _task_video_audio（Core-0）
+ *
+ * 主解码循环：
+ *   - Seek 请求：从 s_vid_frame_offsets 查表后 fseek（不重建 StreamBuffer）
+ *   - 读 chunk 头（8字节）区分视频/音频块：
+ *     - "00dc"：MJPEG 解码 → esp_jpeg_decode → 通知 View + 更新进度条
+ *     - "01wb"：直接推入 StreamBuffer（音频无需解码，已是 PCM）
+ *     - "idx1"：播放结束标志
+ *   - 帧率控制：每帧后等待到 deadline 时刻（usec_per_frame → ms）
+ *   - 帧间贪婪读取：解码视频帧后立即尽量多读随后的音频块，
+ *     保持 StreamBuffer 充足，避免音频任务饥饿
+ *
+ * 双缓冲 s_vid_rgb_buf[2]：
+ *   解码任务写 back_idx，View 层读 1-back_idx（前缓冲），
+ *   写完后 back_idx 翻转，实现无撕裂帧切换。
+ */
 static void _task_video_decode(void *arg)
 {
     ESP_LOGI(TAG, "[VID_DEC] started: %s", s_vid_filepath);
@@ -719,6 +924,38 @@ _cleanup:
 /* ================================================================
  *  摄像头预览任务（Core 1，优先级 5）
  * ================================================================ */
+
+/**
+ * @brief 摄像头预览主任务：帧采集 + 拍照/录制/预览/AI 四路逻辑。
+ *
+ * 每帧循环（轮询 esp_camera_fb_get）：
+ *
+ *   ① 拍照请求检测（录制中禁用，防止录制帧被意外替换）
+ *      - s_capture_requested=true → _do_capture(frame) → 返回
+ *
+ *   ② 录制触发（三缓冲，帧率受控）
+ *      - 按目标帧率（AVI_TARGET_FPS）计算间隔，用 Tick 差防漂移
+ *      - xQueueReceive(free_queue, 0) 非阻塞取空闲槽
+ *        成功 → memcpy → xQueueSend(ready_queue, 0) 非阻塞提交
+ *        失败（写入任务来不及处理）→ 直接丢帧，不阻塞预览
+ *      - 每秒派发 REC_TICK 事件（携带 elapsed_sec）
+ *      - 5分钟超时自动停止（录制安全保护）
+ *
+ *   ③ 录制收尾检测（状态 = FINALIZING）
+ *      - esp_camera_fb_return(frame) → _finalize_recording()
+ *
+ *   ④ 预览帧刷新 + AI 人脸识别叠加
+ *      - memcpy(s_preview_buf, frame->buf)（复制，原始帧仍可用于拍照/录制）
+ *      - AI 开启时（跳帧计数器控制 AI_SKIP_FRAMES=3）：
+ *          计数器归零 → face_detect_run()（完整推理+绘框+缓存）
+ *          计数器未归零 → face_detect_draw_last()（重绘缓存框，无推理）
+ *      - lvgl_port_lock(0) + s_event_cb(PREVIEW_FRAME, s_preview_buf)
+ *
+ * 退出时清理：
+ *   - 若仍在录制（用户按返回键），自动触发录制收尾
+ *   - 释放三缓冲、视频双缓冲、帧偏移查找表的 PSRAM
+ *   - face_detect_deinit() + esp_camera_deinit()
+ */
 static void _task_process_camera(void *arg)
 {
     ESP_LOGI(TAG, "[PREVIEW] task started on core %d", xPortGetCoreID());
@@ -856,6 +1093,20 @@ static void _task_process_camera(void *arg)
  *  公共 API 实现
  * ================================================================ */
 
+/**
+ * @brief 初始化摄像头控制层。
+ *
+ * 分配所有静态缓冲区（PSRAM）：
+ *   - s_rec_bufs[3]：三个录制帧缓冲，每个 320×240×2 = 153600 字节
+ *   - s_vid_rgb_buf[2]：视频播放双缓冲，同样大小
+ *
+ * 初始化图像描述符（供 View 层 lv_imgbtn/lv_img 使用）。
+ * 初始化 SD 卡照片/视频计数器（用于生成唯一文件名）。
+ * 调用 face_detect_init() 预分配检测器（不执行推理）。
+ *
+ * @param event_cb View 层事件回调，不得为 NULL
+ * @return ESP_OK / ESP_ERR_NO_MEM
+ */
 esp_err_t camera_ctrl_init(camera_event_cb_t event_cb)
 {
     if (event_cb == NULL) { return ESP_ERR_INVALID_ARG; }
