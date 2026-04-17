@@ -14,7 +14,7 @@ set(FEATURE_DRAW      1)   # 画图应用
 
 # 基础源文件（始终编译）
 set(APP_SRCS
-    "esp32_s3_szp.c"
+    "bsp/esp32_s3_szp.c"
     "main.c"
     "app_ui_common.c"
     "view/view_boot.c"
